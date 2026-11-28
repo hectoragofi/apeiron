@@ -41,7 +41,7 @@ use super::trace::FrameTrace;
 use super::{keys, mouse, snap, wins, HOTKEY_DELETE, HOTKEY_ESC};
 use crate::layout::{Layout, WinKey};
 use crate::settings::Settings;
-use crate::shared::{Command, MenuSnap, Mode, SearchState, Shared, Snapshot, WinInfo};
+use crate::shared::{Command, MenuSnap, Mode, Monitor, SearchState, Shared, Snapshot, WinInfo};
 
 use camera::Anim;
 use gesture::Gesture;
@@ -179,9 +179,8 @@ struct Win {
     /// Where we last put the real window; if it's still there, our canvas
     /// position is authoritative (the window may be clamped off-screen).
     placed: Option<RECT>,
-    /// The DWM thumbnail standing in for the window, and what it was last told.
-    thumb: isize,
-    shown: Option<Thumb>,
+    /// One DWM thumbnail per display's overlay: `(overlay_hwnd, handle, last_sent)`.
+    thumbs: Vec<(HWND, isize, Option<Thumb>)>,
     /// Invisible resize borders (left, top, right, bottom): the window rect
     /// is bigger than what's drawn.
     inset: (f64, f64, f64, f64),
@@ -211,12 +210,19 @@ impl Win {
     }
 }
 
+pub(super) struct Display {
+    pub mon: Monitor,
+    pub overlay: HWND,
+    pub bg: HWND,
+}
+
 pub struct Canvas {
     /// The engine's own window (timers and hotkeys hang off it).
     hwnd: HWND,
-    overlay: HWND,
-    /// Fullscreen window under every app that draws the canvas itself.
-    bg: HWND,
+    /// One `(overlay, bg)` window pair per connected display, primary first.
+    displays: Vec<Display>,
+    /// Index into `displays` showing the search/switcher panel.
+    search_monitor: usize,
     attached: bool,
     shared: Shared,
     ticker: Ticker,
@@ -355,12 +361,14 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(hwnd: HWND, shared: Shared, ticker: Ticker) -> Self {
-        let (sw, sh) = screen_size();
+        let mons = wins::monitor_infos();
+        mouse::set_monitors(&mons);
+        let (sw, sh) = mons.first().map_or_else(screen_size, |m| (m.w as f64, m.h as f64));
         let settings = Rc::new(shared.settings());
         Canvas {
             hwnd,
-            overlay: HWND::default(),
-            bg: HWND::default(),
+            displays: Vec::new(),
+            search_monitor: 0,
             attached: false,
             shared,
             ticker,
@@ -452,7 +460,8 @@ impl Canvas {
             return;
         }
         match cmd {
-            Command::Attach { overlay, bg } => self.attach(overlay, bg),
+            Command::Attach { displays } => self.attach(displays),
+            Command::Displays(displays) => self.set_displays(displays),
             Command::MouseDown { x, y, additive } => self.mouse_down((x, y), additive),
             Command::ContextMenu { x, y } => self.context_menu((x, y)),
             Command::CloseWindow(id) => self.close_windows(&[id]),
@@ -506,11 +515,24 @@ impl Canvas {
         }
     }
 
-    fn attach(&mut self, overlay: isize, bg: isize) {
-        self.overlay = HWND(overlay as *mut _);
-        self.bg = HWND(bg as *mut _);
-        self.attached = !self.overlay.0.is_null() && !self.bg.0.is_null();
-        (self.sw, self.sh) = screen_size();
+    fn pair_displays(&mut self, pairs: Vec<(isize, isize)>) {
+        let mons = wins::monitor_infos();
+        self.displays = pairs
+            .into_iter()
+            .zip(mons)
+            .filter_map(|((ov, bg), mon)| {
+                let overlay = HWND(ov as *mut _);
+                let bg = HWND(bg as *mut _);
+                (!overlay.0.is_null() && !bg.0.is_null()).then_some(Display { mon, overlay, bg })
+            })
+            .collect();
+        self.attached = !self.displays.is_empty();
+        (self.sw, self.sh) = self.displays.first().map_or_else(screen_size, |d| (d.mon.w as f64, d.mon.h as f64));
+        mouse::set_monitors(&self.monitors_vec());
+    }
+
+    fn attach(&mut self, displays: Vec<(isize, isize)>) {
+        self.pair_displays(displays);
         // A previous run that was killed with its watchdog (sign-out) may
         // have left windows out of reach.
         let n = wins::rescue_all();
@@ -532,7 +554,36 @@ impl Canvas {
             self.tidy();
             self.launch_tidy = self.anim.is_some();
         }
-        log!("canvas attached (screen {}x{})", self.sw, self.sh);
+        log!("canvas attached ({} displays, primary {}x{})", self.displays.len(), self.sw, self.sh);
+    }
+
+    fn set_displays(&mut self, displays: Vec<(isize, isize)>) {
+        self.pair_displays(displays);
+        if self.search_monitor >= self.displays.len() {
+            self.search_monitor = 0;
+        }
+        self.show_bg();
+        if self.shown {
+            self.release_thumbnails();
+            for d in &self.displays {
+                unsafe {
+                    let _ = SetWindowPos(
+                        d.overlay,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    );
+                }
+            }
+            for i in (0..self.wins.len()).rev() {
+                self.register(i);
+            }
+            self.update_view();
+        }
+        self.dirty = true;
     }
 
     /// Esc: closes search first, then leaves the overview.
@@ -670,7 +721,52 @@ impl Canvas {
     fn cursor_on_canvas(&self) -> bool {
         let (x, y) = cursor();
         let h = unsafe { WindowFromPoint(POINT { x: x as i32, y: y as i32 }) };
-        h == self.bg || h == self.overlay
+        self.displays.iter().any(|d| h == d.bg || h == d.overlay)
+    }
+
+    pub(super) fn primary_monitor(&self) -> Monitor {
+        self.displays.first().map(|d| d.mon).unwrap_or(Monitor {
+            x: 0,
+            y: 0,
+            w: self.sw as i32,
+            h: self.sh as i32,
+            work_x: 0,
+            work_y: 0,
+            work_w: self.sw as i32,
+            work_h: self.sh as i32,
+            scale: self.scale(),
+            primary: true,
+        })
+    }
+
+    pub(super) fn monitors_vec(&self) -> Vec<Monitor> {
+        self.displays.iter().map(|d| d.mon).collect()
+    }
+
+    pub(super) fn monitor_at(&self, p: (f64, f64)) -> (usize, Monitor) {
+        self.displays
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.mon.contains(p))
+            .map(|(i, d)| (i, d.mon))
+            .unwrap_or_else(|| (0, self.primary_monitor()))
+    }
+
+    pub(super) fn active_monitor(&self) -> (usize, Monitor) {
+        self.monitor_at(cursor())
+    }
+
+    pub(super) fn scale_at(&self, p: (f64, f64)) -> f64 {
+        self.monitor_at(p).1.scale
+    }
+
+    pub(super) fn max_scale(&self) -> f64 {
+        self.displays.iter().map(|d| d.mon.scale).fold(0.0_f64, f64::max).max(1.0)
+    }
+
+    pub(super) fn overlay_at(&self, p: (f64, f64)) -> HWND {
+        let (i, _) = self.monitor_at(p);
+        self.displays.get(i).or_else(|| self.displays.first()).map_or(HWND::default(), |d| d.overlay)
     }
 
     fn index(&self, id: isize) -> Option<usize> {
@@ -694,11 +790,11 @@ impl Canvas {
         Some(b)
     }
 
-    /// Physical pixels per logical pixel on the overlay, which is what the
-    /// UI draws with (the primary monitor's real scale, not the system DPI
-    /// fixed at sign-in).
+    /// Physical pixels per logical pixel on the primary overlay, which is what
+    /// the primary UI draws with.
     fn scale(&self) -> f64 {
-        let dpi = match unsafe { GetDpiForWindow(self.overlay) } {
+        let overlay = self.displays.first().map_or(HWND::default(), |d| d.overlay);
+        let dpi = match unsafe { GetDpiForWindow(overlay) } {
             0 => unsafe { GetDpiForSystem() },
             dpi => dpi,
         };
@@ -780,6 +876,8 @@ impl Canvas {
             zoom: self.zoom,
             screen_w: self.sw,
             screen_h: self.sh,
+            monitors: self.monitors_vec(),
+            search_monitor: self.search_monitor,
             mode: self.mode(),
             overlay_visible: self.shown,
             windows,

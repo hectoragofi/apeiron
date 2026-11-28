@@ -756,7 +756,7 @@ impl SettingsView {
                 self.picker("mouse_forward", "→", "Forward side button", s.mouse_forward, |s| &mut s.mouse_forward, cx),
             ]),
             section("Hot corners"),
-            note("Push the cursor into a corner of the main screen."),
+            note("Push the cursor into an outer corner of the screen."),
             card(vec![
                 self.picker("corner_tl", "↖", "Top left", s.corner_tl, |s| &mut s.corner_tl, cx),
                 self.picker("corner_tr", "↗", "Top right", s.corner_tr, |s| &mut s.corner_tr, cx),

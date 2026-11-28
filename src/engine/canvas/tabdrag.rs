@@ -123,8 +123,8 @@ impl Canvas {
     /// right on top of its spot, up to the + after the last tab.
     fn strip_rect(&self, g: usize) -> (f64, f64, f64, f64) {
         let (x, y, w, _) = self.tabs[g].spot;
-        let s = self.scale();
         let (l, t) = ((x - self.cam_x) * self.zoom, (y - self.cam_y) * self.zoom);
+        let s = self.scale_at((l, t));
         let n = self.tabs[g].ids.len().max(1);
         // Maximized: its bar comes down over the window, centred.
         let active = windows::Win32::Foundation::HWND(self.tabs[g].active as *mut _);
@@ -150,7 +150,7 @@ impl Canvas {
         let g = self.tab_group(d.id)?;
         let n = self.tabs[g].ids.len();
         let (l, t, r, b) = self.strip_rect(g);
-        let slack = 14.0 * self.scale();
+        let slack = 14.0 * self.scale_at(p);
         if p.0 >= l - slack && p.0 < r + slack && p.1 >= t - slack && p.1 < b + slack {
             let k = ((p.0 - l) / ((r - l) / n as f64)).floor().clamp(0.0, (n - 1) as f64) as usize;
             return Some(Target::Reorder(k));

@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use super::theme;
 use crate::icons;
 use crate::settings::Settings;
-use crate::shared::{Command, EngineHandle, Shared, Snapshot};
+use crate::shared::{Command, EngineHandle, Monitor, Shared, Snapshot};
 
 /// Panel size and distance from the screen corner, logical pixels.
 const WIDTH: f32 = 192.0;
@@ -97,11 +97,32 @@ const ICON_MIN: f64 = 7.0;
 const DRAG_SLOP: f32 = 4.0;
 
 /// The panel's screen rectangle `(left, top, right, bottom)` in physical
-/// pixels, on a screen `screen_w` wide. DWM thumbnails would cover it, so
-/// the engine keeps them out of it.
-pub fn panel_rect(screen_w: f64, scale: f64) -> (f64, f64, f64, f64) {
+/// pixels, in the top-right corner of a monitor at `(mx, my)` of width `mw`.
+/// DWM thumbnails would cover it, so the engine keeps them out of it.
+pub fn panel_rect(mx: f64, my: f64, mw: f64, scale: f64) -> (f64, f64, f64, f64) {
     let (w, h, inset) = (WIDTH as f64 * scale, HEIGHT as f64 * scale, INSET as f64 * scale);
-    (screen_w - inset - w, inset, screen_w - inset, inset + h)
+    (mx + mw - inset - w, my + inset, mx + mw - inset, my + inset + h)
+}
+
+fn primary_mon(snap: &Snapshot) -> Monitor {
+    snap.monitors.first().copied().unwrap_or(Monitor {
+        w: snap.screen_w as i32,
+        h: snap.screen_h as i32,
+        scale: super::primary_dpi() as f64 / 96.0,
+        primary: true,
+        ..Default::default()
+    })
+}
+
+fn viewport_rects(snap: &Snapshot) -> Vec<Rect> {
+    if snap.monitors.is_empty() {
+        vec![(snap.cam_x, snap.cam_y, snap.screen_w / snap.zoom, snap.screen_h / snap.zoom)]
+    } else {
+        snap.monitors
+            .iter()
+            .map(|m| (snap.cam_x + m.x as f64 / snap.zoom, snap.cam_y + m.y as f64 / snap.zoom, m.w as f64 / snap.zoom, m.h as f64 / snap.zoom))
+            .collect()
+    }
 }
 
 /// Whether there's anything to map.
@@ -141,11 +162,11 @@ fn panel(snap: &Snapshot, engine: &EngineHandle) -> Option<Div> {
         .iter()
         .map(|w| MapWin { rect: (w.x, w.y, w.w, w.h), id: w.id, focused: false, lit: lit(w.id), selected: false })
         .collect();
-    let view: Rect = (snap.cam_x, snap.cam_y, snap.screen_w / snap.zoom, snap.screen_h / snap.zoom);
+    let views = viewport_rects(snap);
     let engine = engine.clone();
     // The hovered window's name inside the panel (outside it, window
     // thumbnails would cover it), at the edge away from that window.
-    let fitted = Map::fit(wins.iter().chain(&away).map(|v| v.rect).chain([view]), WIDTH as f64, HEIGHT as f64);
+    let fitted = Map::fit(wins.iter().chain(&away).map(|v| v.rect).chain(views.iter().copied()), WIDTH as f64, HEIGHT as f64);
     let tip = in_map
         .and_then(|id| snap.windows.iter().chain(&snap.away).find(|w| w.id == id))
         .filter(|w| !w.title.is_empty() || !w.exe.is_empty())
@@ -175,7 +196,7 @@ fn panel(snap: &Snapshot, engine: &EngineHandle) -> Option<Div> {
         .border_1()
         .border_color(theme::color_a(theme::BORDER))
         .child(
-            canvas(|_, _, _| (), move |bounds, _, window, _| paint(bounds, window, &wins, &away, view, engine))
+            canvas(|_, _, _| (), move |bounds, _, window, _| paint(bounds, window, &wins, &away, &views, engine))
                 .size_full(),
         )
         .children(tip);
@@ -186,18 +207,20 @@ fn panel(snap: &Snapshot, engine: &EngineHandle) -> Option<Div> {
 pub struct MapView {
     shared: Shared,
     engine: EngineHandle,
+    hwnd: isize,
 }
 
 impl Render for MapView {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        icons::free_gone(icons::Atlas::Map, window);
+        icons::free_gone(self.hwnd, window);
         // The mouse left: no more moves will come here to say so.
         if !window.is_window_hovered() {
             HOVER.set(None);
         }
         let snap = self.shared.snap();
         let scale = window.scale_factor();
-        let (l, t, ..) = panel_rect(snap.screen_w, scale as f64);
+        let mon = primary_mon(&snap);
+        let (l, t, ..) = panel_rect(mon.x as f64, mon.y as f64, mon.w as f64, scale as f64);
         div()
             .size_full()
             .relative()
@@ -271,14 +294,19 @@ pub fn open(cx: &mut App, shared: &Shared, engine: &EngineHandle, overlay: isize
                 window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             },
-            move |_, cx| cx.new(|_| MapView { shared, engine }),
+            move |_, cx| cx.new(|_| MapView { shared, engine, hwnd: 0 }),
         )
         .map_err(|e| log!("couldn't open the minimap window: {e}"))
         .ok()?;
     let hwnd = handle
-        .update(cx, |_, window, cx| {
+        .update(cx, |view, window, cx| {
             window.on_window_should_close(cx, |_, _| false);
-            super::hwnd_of(window)
+            let h = super::hwnd_of(window);
+            if let Some(id) = h {
+                view.hwnd = id;
+                icons::register_atlas(id);
+            }
+            h
         })
         .ok()??;
     let h = HWND(hwnd as *mut _);
@@ -293,6 +321,10 @@ pub fn open(cx: &mut App, shared: &Shared, engine: &EngineHandle, overlay: isize
 }
 
 impl MapWindow {
+    pub fn reset_placed(&mut self) {
+        self.placed = None;
+    }
+
     /// Shows it in the corner while the overlay is up, hides it otherwise,
     /// and returns whether it's up. Runs outside any GPUI update (moving a
     /// window re-enters GPUI).
@@ -310,7 +342,8 @@ impl MapWindow {
         }
         // This thread may see DPI-scaled coordinates; the engine's are physical.
         let k = super::screen_size().0 as f64 / snap.screen_w.max(1.0);
-        let (l, t, r, b) = panel_rect(snap.screen_w, super::primary_dpi() as f64 / 96.0);
+        let mon = primary_mon(snap);
+        let (l, t, r, b) = panel_rect(mon.x as f64, mon.y as f64, mon.w as f64, mon.scale);
         let rect = ((l * k).round() as i32, (t * k).round() as i32, ((r - l) * k).round() as i32, ((b - t) * k).round() as i32);
         unsafe {
             if self.placed != Some(rect) {
@@ -353,9 +386,9 @@ fn paint_icon(window: &mut Window, b: Bounds<Pixels>, id: isize, dim: bool) {
     let _ = window.paint_image(Bounds::new(at, size(s, s)), Corners::default(), image, 0, dim);
 }
 
-fn paint(bounds: Bounds<Pixels>, window: &mut Window, wins: &[MapWin], away: &[MapWin], view: Rect, engine: EngineHandle) {
+fn paint(bounds: Bounds<Pixels>, window: &mut Window, wins: &[MapWin], away: &[MapWin], views: &[Rect], engine: EngineHandle) {
     let (w, h) = (f32::from(bounds.size.width) as f64, f32::from(bounds.size.height) as f64);
-    let fitted = Map::fit(wins.iter().chain(away).map(|v| v.rect).chain([view]), w, h);
+    let fitted = Map::fit(wins.iter().chain(away).map(|v| v.rect).chain(views.iter().copied()), w, h);
     let Some(map) = DRAG.get().or(fitted) else { return };
 
     let text = theme::color(theme::TEXT);
@@ -384,14 +417,16 @@ fn paint(bounds: Bounds<Pixels>, window: &mut Window, wins: &[MapWin], away: &[M
         window.paint_quad(quad(b, px(2.0), fill, px(width), edge, BorderStyle::Solid));
         paint_icon(window, b, v.id, false);
     }
-    window.paint_quad(quad(
-        map.bounds(bounds.origin, view, 4.0),
-        px(3.0),
-        accent.opacity(0.08),
-        px(1.5),
-        accent.opacity(0.9),
-        BorderStyle::Solid,
-    ));
+    for &view in views {
+        window.paint_quad(quad(
+            map.bounds(bounds.origin, view, 4.0),
+            px(3.0),
+            accent.opacity(0.08),
+            px(1.5),
+            accent.opacity(0.9),
+            BorderStyle::Solid,
+        ));
+    }
 
     // Window-level listeners so a drag keeps steering after it leaves the
     // panel. They run before the overlay's own handlers, which never see a
@@ -480,7 +515,7 @@ mod tests {
 
     #[test]
     fn panel_sits_in_the_top_right_corner() {
-        let (l, t, r, b) = super::panel_rect(1920.0, 1.5);
+        let (l, t, r, b) = super::panel_rect(0.0, 0.0, 1920.0, 1.5);
         assert_eq!((r, t), (1920.0 - 18.0, 18.0));
         assert_eq!((r - l, b - t), (288.0, 180.0));
     }

@@ -213,7 +213,6 @@ impl Canvas {
                 continue;
             }
             w.placed = None;
-            w.shown = None;
             self.away.retain(|o| o.hwnd != h);
             self.away.insert(0, w);
         }
@@ -354,13 +353,15 @@ impl Canvas {
 
     pub(super) fn apply_screen(&mut self) {
         self.stop_timer(TIMER_SCREEN);
-        let (sw, sh) = screen_size();
+        let mons = wins::monitor_infos();
+        let (sw, sh) = mons.first().map_or_else(screen_size, |m| (m.w as f64, m.h as f64));
         if (sw, sh) != (self.sw, self.sh) {
             log!("screen is now {sw}x{sh}");
             // It was scaled to fill the old screen.
             crate::wallpaper::reload();
         }
         (self.sw, self.sh) = (sw, sh);
+        mouse::set_monitors(&mons);
         self.shared.emit(UiEvent::Screen);
         self.update_view();
     }
@@ -434,10 +435,12 @@ impl Canvas {
         self.dirty = true;
     }
 
-    fn show_bg(&self) {
+    pub(super) fn show_bg(&self) {
         let cmd = if self.paused || self.locked || !self.cfg().canvas { SW_HIDE } else { SW_SHOWNOACTIVATE };
-        unsafe {
-            let _ = ShowWindowAsync(self.bg, cmd);
+        for d in &self.displays {
+            unsafe {
+                let _ = ShowWindowAsync(d.bg, cmd);
+            }
         }
     }
 
@@ -484,7 +487,7 @@ impl Canvas {
         // Labels sit above windows at a fixed screen size, so each row needs
         // room for one in canvas pixels at the zoom that frames the result.
         // That zoom depends on the room; a few passes settle it.
-        let label = if cfg.show_labels { (labels::LABEL_ROOM as f64 + 6.0) * self.scale() } else { 0.0 };
+        let label = if cfg.show_labels { (labels::LABEL_ROOM as f64 + 6.0) * self.max_scale() } else { 0.0 };
         let arrange = |room: f64| {
             let padded: Vec<(f64, f64)> = order.iter().map(|&u| (rects[u].2, rects[u].3 + room)).collect();
             let spots = tidy::arrange(&padded, gap);
@@ -519,7 +522,12 @@ impl Canvas {
         // with the focused (or topmost) window that was on screen there, so it
         // doesn't land on empty canvas. With none on screen, centre one.
         let (gx, gy) = self.origin;
-        let seen = |w: &&Win| w.x < gx + self.sw && w.y < gy + self.sh && w.x + w.w > gx && w.y + w.h > gy;
+        let seen = |w: &&Win| {
+            self.displays.iter().any(|d| {
+                let (mx, my, mw, mh) = d.mon.rect();
+                w.x < gx + mx + mw && w.y < gy + my + mh && w.x + w.w > gx + mx && w.y + w.h > gy + my
+            })
+        };
         let focused_first = |w: &&Win| Some(w.id()) != self.focused;
         let on_screen = self.wins.iter().filter(seen).min_by_key(focused_first);
         if let Some(w) = on_screen.or_else(|| self.wins.iter().min_by_key(focused_first)) {
@@ -550,10 +558,11 @@ impl Canvas {
         // Labels are drawn at a fixed screen size: room for one at the zoom
         // that frames the whole layout.
         let room = match self.bounds() {
-            Some(b) if cfg.show_labels => ((labels::LABEL_ROOM as f64 + 6.0) * self.scale() / self.frame(b).2).ceil(),
+            Some(b) if cfg.show_labels => ((labels::LABEL_ROOM as f64 + 6.0) * self.max_scale() / self.frame(b).2).ceil(),
             _ => 0.0,
         };
-        let view = (self.cam_x, self.cam_y, self.sw / self.zoom, self.sh / self.zoom);
+        let (mx, my, mw, mh) = self.active_monitor().1.rect();
+        let view = (self.cam_x + mx / self.zoom, self.cam_y + my / self.zoom, mw / self.zoom, mh / self.zoom);
         let w = &self.wins[i];
         tidy::next_slot(&rects, (w.w, w.h), view, cfg.gap.round(), room)
     }
@@ -620,7 +629,10 @@ impl Canvas {
             let back = self.away.iter().position(|o| o.hwnd == h).map(|k| self.away.remove(k));
             let (x, y) = match &back {
                 Some(o) => (o.x, o.y),
-                None => (self.cam_x + (self.sw / self.zoom - w) / 2.0, self.cam_y + (self.sh / self.zoom - hgt) / 2.0),
+                None => {
+                    let (mx, my, mw, mh) = self.active_monitor().1.rect();
+                    (self.cam_x + (mx + (mw - w) / 2.0) / self.zoom, self.cam_y + (my + (mh - hgt) / 2.0) / self.zoom)
+                }
             };
             let win = Win {
                 hwnd: h,
@@ -632,8 +644,7 @@ impl Canvas {
                 w,
                 h: hgt,
                 placed: None,
-                thumb: 0,
-                shown: None,
+                thumbs: Vec::new(),
                 inset: wins::frame_inset(h, &r),
                 asked: None,
                 maximized: back.as_ref().is_some_and(|o| o.maximized && (o.w, o.h) == (w, hgt)),
@@ -769,8 +780,7 @@ impl Canvas {
                 w,
                 h: hgt,
                 placed,
-                thumb: 0,
-                shown: None,
+                thumbs: Vec::new(),
                 inset,
                 asked: None,
                 maximized,
@@ -995,8 +1005,10 @@ impl Canvas {
         self.cancel_hide();
         self.unregister_esc();
         self.release_thumbnails();
-        unsafe {
-            let _ = ShowWindowAsync(self.overlay, SW_HIDE);
+        for d in &self.displays {
+            unsafe {
+                let _ = ShowWindowAsync(d.overlay, SW_HIDE);
+            }
         }
         (self.shown, self.overview, self.search, self.hovered) = (false, false, None, None);
         self.dirty = true;

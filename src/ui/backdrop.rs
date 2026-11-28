@@ -9,23 +9,23 @@ use gpui::*;
 
 use super::theme;
 use crate::settings::{Background, Settings};
-use crate::shared::Snapshot;
+use crate::shared::{Monitor, Snapshot};
 use crate::wallpaper::{self, Wallpaper};
 
 /// The wallpaper shrinks as `zoom ^ ZOOM_EXP`: zooming out pulls back from
 /// it gently, so it still reads as the same place.
 const ZOOM_EXP: f64 = 0.35;
 
-/// Paints the backdrop into `bounds` (the whole window).
-pub fn paint(bounds: Bounds<Pixels>, window: &mut Window, snap: &Snapshot, settings: &Settings, scale: f32) {
+/// Paints the backdrop into `bounds` (one display's window).
+pub fn paint(bounds: Bounds<Pixels>, window: &mut Window, snap: &Snapshot, settings: &Settings, mon: Monitor, scale: f32) {
     if settings.background == Background::Wallpaper {
         if let Some(wp) = wallpaper::current() {
-            paint_wallpaper(bounds, window, snap, &wp, settings.parallax, scale);
+            paint_wallpaper(bounds, window, snap, mon, &wp, settings.parallax, scale);
             return;
         }
     }
     if settings.show_grid {
-        paint_grid(bounds, window, snap.cam_x, snap.cam_y, snap.zoom, scale);
+        paint_grid(bounds, window, snap.cam_x, snap.cam_y, snap.zoom, mon, scale);
     }
 }
 
@@ -33,15 +33,16 @@ fn paint_wallpaper(
     bounds: Bounds<Pixels>,
     window: &mut Window,
     snap: &Snapshot,
+    mon: Monitor,
     wp: &Wallpaper,
     parallax: f64,
     scale: f32,
 ) {
     let s = scale as f64;
     let at = |v: f64| px((v / s) as f32);
-    let (sw, sh) = (snap.screen_w, snap.screen_h);
+    let (sw, sh) = (mon.w as f64, mon.h as f64);
     let pad = wallpaper::PAD as f64;
-    for (x, y, w, h) in tiles(snap, wp.w, wp.h, parallax) {
+    for (x, y, w, h) in tiles_for(snap, mon, wp.w, wp.h, parallax) {
         // Quarter edges on whole pixels, so neighbours meet exactly.
         let xs = [x, (x + w / 2.0).round(), (x + w).round()];
         let ys = [y, (y + h / 2.0).round(), (y + h).round()];
@@ -68,32 +69,33 @@ fn paint_wallpaper(
     }
 }
 
-/// Screen rects `(x, y, w, h)` in physical pixels of the 2x2 mirror tiles
-/// that cover the screen, for a `pic_w` x `pic_h` picture.
+/// Screen rects `(x, y, w, h)` in local physical pixels of the 2x2 mirror
+/// tiles that cover `mon`, for a `pic_w` x `pic_h` picture.
 ///
 /// The scene scrolls `parallax` times as far as the canvas does (measured
-/// at the screen centre, so zooming about the centre doesn't slide it), and
-/// at the canvas origin and zoom 1 the picture fills the screen, centred,
-/// just like the real desktop.
-fn tiles(snap: &Snapshot, pic_w: f64, pic_h: f64, parallax: f64) -> Vec<(f64, f64, f64, f64)> {
+/// at the primary screen centre, so zooming about the centre doesn't slide
+/// it), and at the canvas origin and zoom 1 the picture fills the primary
+/// screen, centred, just like the real desktop, and tiles seamlessly across
+/// neighbouring monitors.
+fn tiles_for(snap: &Snapshot, mon: Monitor, pic_w: f64, pic_h: f64, parallax: f64) -> Vec<(f64, f64, f64, f64)> {
     let (sw, sh, z) = (snap.screen_w, snap.screen_h, snap.zoom);
+    let (mw, mh) = (mon.w as f64, mon.h as f64);
     if pic_w <= 0.0 || pic_h <= 0.0 || z <= 0.0 {
         return Vec::new();
     }
     let k = z.powf(ZOOM_EXP);
     let (pw, ph) = (pic_w * k, pic_h * k);
-    // Where the picture's top-left lands: centred at home, then shifted by
-    // the scroll (the canvas point under the screen centre, relative to
-    // home, in screen pixels).
-    let x0 = (sw - pw) / 2.0 - parallax * (snap.cam_x * z + sw / 2.0 * (1.0 - z));
-    let y0 = (sh - ph) / 2.0 - parallax * (snap.cam_y * z + sh / 2.0 * (1.0 - z));
+    // Where the picture's top-left lands in virtual-screen coordinates, then
+    // shifted into `mon`'s local coordinates.
+    let x0 = (sw - pw) / 2.0 - parallax * (snap.cam_x * z + sw / 2.0 * (1.0 - z)) - mon.x as f64;
+    let y0 = (sh - ph) / 2.0 - parallax * (snap.cam_y * z + sh / 2.0 * (1.0 - z)) - mon.y as f64;
     let (tw, th) = (pw * 2.0, ph * 2.0);
     let first = |origin: f64, step: f64| origin + ((-origin) / step).floor() * step;
     let mut out = Vec::new();
     let mut y = first(y0, th);
-    while y < sh {
+    while y < mh {
         let mut x = first(x0, tw);
-        while x < sw {
+        while x < mw {
             // Whole pixels, so zoom 1 maps texels to pixels one to one.
             out.push((x.round(), y.round(), tw, th));
             x += tw;
@@ -103,16 +105,22 @@ fn tiles(snap: &Snapshot, pic_w: f64, pic_h: f64, parallax: f64) -> Vec<(f64, f6
     out
 }
 
+#[cfg(test)]
+fn tiles(snap: &Snapshot, pic_w: f64, pic_h: f64, parallax: f64) -> Vec<(f64, f64, f64, f64)> {
+    let mon = Monitor { w: snap.screen_w as i32, h: snap.screen_h as i32, ..Default::default() };
+    tiles_for(snap, mon, pic_w, pic_h, parallax)
+}
+
 /// Dot grid that moves with the camera, so empty canvas still reads as motion.
-fn paint_grid(bounds: Bounds<Pixels>, window: &mut Window, cam_x: f64, cam_y: f64, zoom: f64, scale: f32) {
+fn paint_grid(bounds: Bounds<Pixels>, window: &mut Window, cam_x: f64, cam_y: f64, zoom: f64, mon: Monitor, scale: f32) {
     let mut step = theme::GRID_STEP * zoom;
     while step < theme::GRID_MIN_STEP {
         step *= 2.0;
     }
     let s = scale as f64;
     let (w, h) = (f32::from(bounds.size.width) as f64 * s, f32::from(bounds.size.height) as f64 * s);
-    let ox = (-cam_x * zoom).rem_euclid(step);
-    let oy = (-cam_y * zoom).rem_euclid(step);
+    let ox = (-cam_x * zoom - mon.x as f64).rem_euclid(step);
+    let oy = (-cam_y * zoom - mon.y as f64).rem_euclid(step);
     let dot = theme::color(theme::DOT);
     let dot_size = px((theme::DOT_SIZE / s) as f32);
     let mut y = oy;
@@ -173,5 +181,19 @@ mod tests {
         let (x, y, ..) = t.iter().copied().find(|r| r.0 <= 960.0 && r.1 <= 540.0 && r.0 + r.2 > 960.0 && r.1 + r.3 > 540.0).unwrap();
         // The picture (top-left quarter) is centred on the screen.
         assert!((x + 1920.0 * k / 2.0 - 960.0).abs() <= 1.0 && (y + 1080.0 * k / 2.0 - 540.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn secondary_monitor_tiles_meet_at_seam() {
+        let s = snap(-300.0, 120.0, 0.7);
+        let m1 = super::Monitor { x: 0, y: 0, w: 1920, h: 1080, ..Default::default() };
+        let m2 = super::Monitor { x: 1920, y: 0, w: 1920, h: 1080, ..Default::default() };
+        let t1 = super::tiles_for(&s, m1, 1920.0, 1080.0, 0.35);
+        let t2 = super::tiles_for(&s, m2, 1920.0, 1080.0, 0.35);
+        // Any tile spanning x=1920 on monitor 1 appears shifted by -1920 on monitor 2.
+        let seam1: Vec<_> = t1.iter().filter(|r| r.0 < 1920.0 && r.0 + r.2 > 1920.0).map(|r| (r.0 - 1920.0, r.1)).collect();
+        let seam2: Vec<_> = t2.iter().filter(|r| r.0 <= 0.0 && r.0 + r.2 > 0.0).map(|r| (r.0, r.1)).collect();
+        assert!(!seam1.is_empty());
+        assert_eq!(seam1, seam2);
     }
 }

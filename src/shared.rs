@@ -112,6 +112,38 @@ pub struct TabsSnap {
     pub tabs: Vec<WinInfo>,
 }
 
+/// One connected display, physical pixels of the virtual desktop.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Monitor {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub work_x: i32,
+    pub work_y: i32,
+    pub work_w: i32,
+    pub work_h: i32,
+    pub scale: f64,
+    pub primary: bool,
+}
+
+impl Monitor {
+    pub fn rect(&self) -> (f64, f64, f64, f64) {
+        (self.x as f64, self.y as f64, self.w as f64, self.h as f64)
+    }
+
+    pub fn work_rect(&self) -> (f64, f64, f64, f64) {
+        (self.work_x as f64, self.work_y as f64, self.work_w as f64, self.work_h as f64)
+    }
+
+    pub fn contains(&self, p: (f64, f64)) -> bool {
+        p.0 >= self.x as f64
+            && p.0 < (self.x + self.w) as f64
+            && p.1 >= self.y as f64
+            && p.1 < (self.y + self.h) as f64
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub cam_x: f64,
@@ -119,6 +151,10 @@ pub struct Snapshot {
     pub zoom: f64,
     pub screen_w: f64,
     pub screen_h: f64,
+    /// Connected displays, primary first (index 0).
+    pub monitors: Vec<Monitor>,
+    /// Index into `monitors` where the search/switcher panel is shown.
+    pub search_monitor: usize,
     pub mode: Mode,
     pub overlay_visible: bool,
     /// Topmost first. Shared between snapshots until a window, the focus or
@@ -201,9 +237,11 @@ pub struct MenuItem {
 /// Input from the GPUI thread (positions are physical pixels).
 #[derive(Clone, Debug)]
 pub enum Command {
-    /// The overlay and background HWNDs; the engine ignores everything else
-    /// until it has them.
-    Attach { overlay: isize, bg: isize },
+    /// The `(overlay, bg)` HWND pairs per display, primary first; the engine
+    /// ignores everything else until it has them.
+    Attach { displays: Vec<(isize, isize)> },
+    /// Displays added, removed, or reconfigured while running.
+    Displays(Vec<(isize, isize)>),
     /// `additive`: Ctrl or Shift held (add to the selection).
     MouseDown { x: f64, y: f64, additive: bool },
     /// Ask the window to close (as its own close button would).

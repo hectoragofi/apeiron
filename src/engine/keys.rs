@@ -160,14 +160,21 @@ static CAPTURING: AtomicBool = AtomicBool::new(false);
 static WIN_ARMED: AtomicBool = AtomicBool::new(false);
 /// The Windows key: 0 up, 1 down on its own, 2 down with another key.
 static WIN: AtomicU8 = AtomicU8::new(0);
-/// The overlay. Typing only searches with the pointer over it, not over an
-/// app on another monitor.
-static OVERLAY: AtomicIsize = AtomicIsize::new(0);
+/// The overlays. Typing only searches with the pointer over one of them, not
+/// over an app on a display whose overlay isn't up.
+const MAX_OVERLAYS: usize = 8;
+static OVERLAYS: [AtomicIsize; MAX_OVERLAYS] = [const { AtomicIsize::new(0) }; MAX_OVERLAYS];
+static OVERLAY_COUNT: AtomicU8 = AtomicU8::new(0);
 
-pub fn set_launcher_armed(typing: bool, win: bool, overlay: HWND) {
+pub fn set_launcher_armed(typing: bool, win: bool, overlays: &[HWND]) {
     TYPE_ARMED.store(typing, Ordering::Release);
     WIN_ARMED.store(win, Ordering::Release);
-    OVERLAY.store(overlay.0 as isize, Ordering::Release);
+    let n = overlays.len().min(MAX_OVERLAYS);
+    OVERLAY_COUNT.store(0, Ordering::Release);
+    for (i, h) in overlays.iter().take(n).enumerate() {
+        OVERLAYS[i].store(h.0 as isize, Ordering::Release);
+    }
+    OVERLAY_COUNT.store(n as u8, Ordering::Release);
 }
 
 pub fn set_capturing(on: bool) {
@@ -238,7 +245,12 @@ fn launcher(k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
 
 fn pointer_on_overlay() -> bool {
     let mut p = windows::Win32::Foundation::POINT::default();
-    unsafe { GetCursorPos(&mut p).is_ok() && WindowFromPoint(p).0 as isize == OVERLAY.load(Ordering::Acquire) }
+    if unsafe { GetCursorPos(&mut p) }.is_err() {
+        return false;
+    }
+    let hit = unsafe { WindowFromPoint(p) }.0 as isize;
+    let n = OVERLAY_COUNT.load(Ordering::Acquire) as usize;
+    (0..n).any(|i| OVERLAYS[i].load(Ordering::Acquire) == hit)
 }
 
 /// The character the key types with the current Shift and Caps Lock, in

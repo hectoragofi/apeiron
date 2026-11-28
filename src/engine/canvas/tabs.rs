@@ -334,7 +334,7 @@ impl Canvas {
             self.end_live();
         }
         fit(&mut w, spot);
-        (w.placed, w.shown) = (None, None);
+        w.placed = None;
         let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
         unsafe {
             let _ = SetWindowPos(w.hwnd, None, HIDE_AT.0, HIDE_AT.1, w.w.round() as i32, w.h.round() as i32, flags);
@@ -731,8 +731,9 @@ impl Canvas {
     /// window dragged across the desktop shouldn't merge when it passes
     /// over the top of another).
     fn drop_target(&self, p: (f64, f64), skip: isize, title_only: bool) -> Option<isize> {
-        let room = (crate::ui::labels::LABEL_ROOM.max(STRIP_H) as f64) * self.scale();
-        let title = 34.0 * self.scale();
+        let s = self.scale_at(p);
+        let room = (crate::ui::labels::LABEL_ROOM.max(STRIP_H) as f64) * s;
+        let title = 34.0 * s;
         let cam = (self.cam_x, self.cam_y, self.zoom);
         let skip_group = self.tab_group(skip);
         self.wins

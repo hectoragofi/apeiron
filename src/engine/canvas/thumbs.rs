@@ -3,11 +3,12 @@
 
 use std::time::Instant;
 
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::engine::wins;
+use crate::shared::Monitor;
 use crate::ui::search;
 
 /// Opacity of a window being dropped into another's tabs.
@@ -24,13 +25,27 @@ pub(super) struct Thumb {
     visible: bool,
 }
 
+/// One display's overlay, as placing that display's thumbnails needs it.
+struct Overlay {
+    hwnd: HWND,
+    mon: Monitor,
+    /// The overlay's client area from its window corner, which GPUI insets by
+    /// an invisible frame.
+    offset: (i32, i32),
+    /// The search panel's `(left, top, right, bottom)`, when this display is
+    /// the one showing it.
+    panel: Option<(f64, f64, f64, f64)>,
+}
+
 impl Canvas {
     /// Real windows have been moved; drop the overlay.
     pub(super) fn hide_overlay(&mut self) {
         self.end_live();
         self.cancel_hide();
         unsafe {
-            let _ = ShowWindowAsync(self.overlay, SW_HIDE);
+            for d in &self.displays {
+                let _ = ShowWindowAsync(d.overlay, SW_HIDE);
+            }
             SetTimer(Some(self.hwnd), TIMER_RELEASE, RELEASE_DELAY_MS, None);
         }
         self.unregister_esc();
@@ -60,8 +75,8 @@ impl Canvas {
         if self.shown || !self.attached || !self.cfg().canvas {
             return;
         }
-        if !unsafe { IsWindow(Some(self.overlay)) }.as_bool() {
-            log!("the overlay window is gone; quitting");
+        if self.displays.iter().any(|d| !unsafe { IsWindow(Some(d.overlay)) }.as_bool()) {
+            log!("an overlay window is gone; quitting");
             self.quit();
             return;
         }
@@ -76,15 +91,17 @@ impl Canvas {
         // Publish before the overlay appears so its first frame is current.
         self.publish();
         unsafe {
-            let _ = SetWindowPos(
-                self.overlay,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-            );
+            for d in &self.displays {
+                let _ = SetWindowPos(
+                    d.overlay,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+            }
         }
         // Bottom-most first so later (higher) windows draw on top; a
         // window's second thumbnail goes right after its first so it keeps
@@ -95,19 +112,26 @@ impl Canvas {
         self.update_view();
     }
 
-    /// Gives window `i` its thumbnail, drawn above every existing one.
+    /// Gives window `i` its thumbnail on every display's overlay, drawn above
+    /// every existing one.
     pub(super) fn register(&mut self, i: usize) {
         let w = &mut self.wins[i];
-        w.thumb = unsafe { DwmRegisterThumbnail(self.overlay, w.hwnd) }.unwrap_or(0);
-        w.shown = None;
+        w.thumbs.clear();
+        for d in &self.displays {
+            let thumb = unsafe { DwmRegisterThumbnail(d.overlay, w.hwnd) }.unwrap_or(0);
+            if thumb != 0 {
+                w.thumbs.push((d.overlay, thumb, None));
+            }
+        }
     }
 
     pub(super) fn unregister(w: &mut Win) {
-        if w.thumb != 0 {
-            unsafe {
-                let _ = DwmUnregisterThumbnail(w.thumb);
+        for (_, thumb, _) in w.thumbs.drain(..) {
+            if thumb != 0 {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(thumb);
+                }
             }
-            w.thumb = 0;
         }
     }
 
@@ -153,58 +177,80 @@ impl Canvas {
         }
         self.arm_peek();
         let cam = (self.cam_x, self.cam_y, self.zoom);
-        let (sw, sh) = (self.sw as i32, self.sh as i32);
-        let scale = self.scale();
-        // Thumbnails are placed from the overlay's window corner, but
-        // everything else (rings, hit tests) from its client area, which
-        // GPUI insets by an invisible frame.
-        let (ox, oy) = wins::client_offset(self.overlay);
         let matching = self.search.as_ref().map(|s| &s.results);
-        // Thumbnails draw over GPUI, so they're cut back from the search
-        // panel at the top. (The minimap has a window of its own above them.)
-        let panel = self.search.as_ref().map(|s| search::panel_rect(s, self.sw, scale));
         // A window about to be dropped into tabs goes see-through, so the
         // one it joins (and the preview above it) shows.
         let mut ghosts = self.tab_ghosts();
         ghosts.extend(self.drag.as_ref().filter(|d| d.tab_drop.is_some()).and_then(|d| d.target));
+        // Thumbnails are placed from each overlay's window corner, while
+        // everything else (rings, hit tests) uses its client area, which GPUI
+        // insets by an invisible frame. Only the search monitor clips for the
+        // search panel.
+        let overlays: Vec<Overlay> = self
+            .displays
+            .iter()
+            .enumerate()
+            .map(|(di, d)| {
+                let panel = if di == self.search_monitor {
+                    self.search.as_ref().map(|s| search::panel_rect(s, d.mon.w as f64, d.mon.scale))
+                } else {
+                    None
+                };
+                Overlay { hwnd: d.overlay, mon: d.mon, offset: wins::client_offset(d.overlay), panel }
+            })
+            .collect();
         for w in &mut self.wins {
-            if w.thumb == 0 {
-                continue;
-            }
             let full = screen_rect(w, cam);
-            let mut r = full;
-            if let Some((pl, _, pr, pb)) = panel {
-                let pb = pb.ceil() as i32;
-                if r.top < pb && (r.left as f64) < pr && (r.right as f64) > pl {
-                    r.top = pb;
-                }
-            }
             let dim = matching.is_some_and(|m| !m.contains(&w.id()));
             let opacity = if ghosts.contains(&w.id()) { GHOST } else if dim { DIMMED } else { 255 };
-            let visible = r.right > r.left.max(0) && r.bottom > r.top.max(0) && r.left < sw && r.top < sh;
-            let source = source_rect(r, full, w.w, w.h);
-            let dest = RECT { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy };
-            let next = Thumb { dest, source, opacity, visible };
-            // Off-screen thumbnails that stay off-screen need nothing at all.
-            let same = w.shown.is_some_and(|s| s == next || (!s.visible && !visible));
-            if same {
-                continue;
-            }
-            w.shown = Some(next);
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION
-                    | DWM_TNP_RECTSOURCE
-                    | DWM_TNP_VISIBLE
-                    | DWM_TNP_OPACITY
-                    | DWM_TNP_SOURCECLIENTAREAONLY,
-                rcDestination: dest,
-                rcSource: source,
-                opacity: next.opacity,
-                fVisible: visible.into(),
-                fSourceClientAreaOnly: false.into(),
-            };
-            unsafe {
-                let _ = DwmUpdateThumbnailProperties(w.thumb, &props);
+            for o in &overlays {
+                let Some((_, thumb, shown)) = w.thumbs.iter_mut().find(|(h, _, _)| *h == o.hwnd) else {
+                    continue;
+                };
+                if *thumb == 0 {
+                    continue;
+                }
+                let (ox, oy) = o.offset;
+                let (mx, my) = (o.mon.x, o.mon.y);
+                let local_full = RECT {
+                    left: full.left - mx,
+                    top: full.top - my,
+                    right: full.right - mx,
+                    bottom: full.bottom - my,
+                };
+                let mut r = local_full;
+                if let Some((pl, _, pr, pb)) = o.panel {
+                    let pb = pb.ceil() as i32;
+                    if r.top < pb && (r.left as f64) < pr && (r.right as f64) > pl {
+                        r.top = pb;
+                    }
+                }
+                let visible =
+                    r.right > r.left.max(0) && r.bottom > r.top.max(0) && r.left < o.mon.w && r.top < o.mon.h;
+                let source = source_rect(r, local_full, w.w, w.h);
+                let dest = RECT { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy };
+                let next = Thumb { dest, source, opacity, visible };
+                // Off-screen thumbnails that stay off-screen need nothing at all.
+                let same = shown.is_some_and(|s| s == next || (!s.visible && !visible));
+                if same {
+                    continue;
+                }
+                *shown = Some(next);
+                let props = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION
+                        | DWM_TNP_RECTSOURCE
+                        | DWM_TNP_VISIBLE
+                        | DWM_TNP_OPACITY
+                        | DWM_TNP_SOURCECLIENTAREAONLY,
+                    rcDestination: dest,
+                    rcSource: source,
+                    opacity: next.opacity,
+                    fVisible: visible.into(),
+                    fSourceClientAreaOnly: false.into(),
+                };
+                unsafe {
+                    let _ = DwmUpdateThumbnailProperties(*thumb, &props);
+                }
             }
         }
     }
