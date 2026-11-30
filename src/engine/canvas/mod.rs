@@ -11,6 +11,7 @@
 //! labels and so on from the `Snapshot` published by [`Canvas::flush`].
 
 mod camera;
+mod desk;
 mod desktop;
 mod gesture;
 mod input;
@@ -351,6 +352,8 @@ pub struct Canvas {
     ipc_flags: (bool, bool),
     /// Times motion has come to rest (published as `Snapshot::settles`).
     ipc_settles: u64,
+    /// The desktop's files, Show Desktop and takeover mode (see `desk`).
+    desk: desk::DeskState,
 }
 
 impl Canvas {
@@ -435,6 +438,7 @@ impl Canvas {
             ipc_back: None,
             ipc_flags: (false, false),
             ipc_settles: 0,
+            desk: desk::DeskState::default(),
         }
     }
 
@@ -485,6 +489,7 @@ impl Canvas {
                     self.canvas_mode_changed();
                 }
                 self.apply_keys();
+                self.sync_system();
                 self.update_view();
             }
             Command::SetPaused(p) => self.set_paused(p),
@@ -503,6 +508,7 @@ impl Canvas {
             }
             Command::Ipc(call) => self.ipc(call),
             Command::Quit => self.quit(),
+            Command::DeskPress { x, y, additive, clicks } => self.desk_bg_press((x, y), additive, clicks),
         }
     }
 
@@ -525,6 +531,9 @@ impl Canvas {
         self.restore_tabs();
         self.restored = true;
         self.dirty = true;
+        // A run that crashed may have left system settings changed.
+        crate::takeover::restore_all();
+        self.sync_system();
         // Optionally, every start lays the windows out tidily (as Ctrl+Alt+T
         // does), then returns to them. Off by default: it overrides the
         // restored layout and pulls windows off other monitors into rows.
@@ -582,6 +591,7 @@ impl Canvas {
             TIMER_HOVER => self.hover_focus(),
             TIMER_SWITCH => self.show_switcher(),
             TIMER_PEEK => self.start_peek(),
+            desk::TIMER_DESK_RENAME => self.desk_rename_timer(),
             _ => {}
         }
     }

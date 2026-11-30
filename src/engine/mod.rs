@@ -46,6 +46,12 @@ pub const WM_APP_PEEK: u32 = WM_APP + 7;
 pub const WM_APP_TYPE: u32 = WM_APP + 8;
 /// The installed apps have been read again.
 pub const WM_APP_APPS: u32 = WM_APP + 9;
+/// Something on the desktop was added, removed or renamed.
+pub const WM_APP_DESK: u32 = WM_APP + 40;
+/// The desktop file's rename box closed: `wparam` 1 to keep the new name.
+pub const WM_APP_DESK_RENAME: u32 = WM_APP + 41;
+/// Win+Tab or Win+D in takeover mode (`keys::TAKEOVER_*` in `wparam`).
+pub const WM_APP_TAKEOVER: u32 = WM_APP + 42;
 
 pub const HOTKEY_OVERVIEW: i32 = 1;
 pub const HOTKEY_QUIT: i32 = 2;
@@ -72,6 +78,7 @@ thread_local! {
     static PADS: RefCell<Touchpads> = RefCell::new(Touchpads::default());
     static COMMANDS: RefCell<Option<Receiver<Command>>> = const { RefCell::new(None) };
     static TICKER: RefCell<Option<Ticker>> = const { RefCell::new(None) };
+    static ENGINE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
 /// Starts the engine thread and waits for its window to exist.
@@ -94,6 +101,11 @@ fn run(shared: Shared, commands: Receiver<Command>, ready: mpsc::Sender<Result<i
             return;
         }
     };
+    ENGINE.with(|e| e.set(hwnd.0 as isize));
+    // The desktop's files drag into apps and copy to the clipboard: OLE.
+    if let Err(e) = unsafe { windows::Win32::System::Ole::OleInitialize(None) } {
+        log!("warning: no OLE on the engine thread (dragging desktop files out won't work): {e}");
+    }
     if let Err(e) = touchpad::register(hwnd) {
         log!("warning: couldn't register for touchpad input: {e}");
     }
@@ -217,13 +229,26 @@ unsafe extern "system" fn on_win_event(
 /// whatever changed. Win32 calls made from inside the canvas can re-enter
 /// this window procedure synchronously; those nested messages are skipped.
 fn with_canvas<R>(f: impl FnOnce(&mut Canvas) -> R) -> Option<R> {
-    CANVAS.with(|c| {
+    let r = CANVAS.with(|c| {
         let mut guard = c.try_borrow_mut().ok()?;
         let canvas = guard.as_mut()?;
         let r = f(canvas);
         canvas.flush();
         Some(r)
-    })
+    });
+    if r.is_some() {
+        run_shell_calls();
+    }
+    r
+}
+
+/// Shell calls the canvas queued (menus, drags, confirmations: modal
+/// loops), run once it has let go so it keeps working meanwhile.
+fn run_shell_calls() {
+    let hwnd = HWND(ENGINE.with(|e| e.get()) as *mut _);
+    for outcome in crate::desk::run_pending(hwnd) {
+        with_canvas(|c| c.desk_outcome(outcome));
+    }
 }
 
 /// Applies every queued command under one borrow and publishes once. If the
@@ -272,7 +297,30 @@ fn coalesce(cmds: Vec<Command>) -> Vec<Command> {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // The desktop files' shell menu draws its submenus through its owner.
+    if let Some(r) = crate::desk::menu_msg(msg, wp, lp) {
+        return r;
+    }
     match msg {
+        WM_APP_DESK => {
+            with_canvas(|c| c.desk_rescan());
+            return LRESULT(0);
+        }
+        WM_APP_DESK_RENAME => {
+            with_canvas(|c| c.desk_rename_done(wp.0 == 1));
+            return LRESULT(0);
+        }
+        WM_APP_TAKEOVER => {
+            with_canvas(|c| c.takeover_key(wp.0));
+            return LRESULT(0);
+        }
+        // It has the keyboard after a desktop file was clicked; Alt+F4
+        // there must not close the engine.
+        WM_CLOSE => return LRESULT(0),
+        // This window has the keyboard after a desktop file was clicked.
+        WM_KEYDOWN if with_canvas(|c| c.desk_key(wp.0 as u16)) == Some(true) => {
+            return LRESULT(0);
+        }
         WM_INPUT => {
             let frame = PADS.with(|p| {
                 let sw = GetSystemMetrics(SM_CXSCREEN) as f64;

@@ -275,6 +275,10 @@ impl Canvas {
             return;
         }
         let target = self.hit(p).map(|i| self.wins[i].id());
+        // Desktop files lie on the canvas floor, under every window.
+        if target.is_none() && self.desk_press(p, additive) {
+            return;
+        }
         // A press on empty canvas lets a glide back to real windows finish
         // (often a tap right after a swipe); anything else takes over.
         if target.is_none() && self.anim.as_ref().is_some_and(|a| a.commit) {
@@ -308,6 +312,9 @@ impl Canvas {
     }
 
     pub(super) fn mouse_move(&mut self, p: (f64, f64)) {
+        if self.desk_move(p) {
+            return;
+        }
         let Some(d) = self.drag.as_mut() else {
             self.set_hover(p);
             return;
@@ -404,6 +411,9 @@ impl Canvas {
     }
 
     pub(super) fn mouse_up(&mut self) {
+        if self.desk_up() {
+            return;
+        }
         let Some(d) = self.drag.take() else { return };
         self.dirty = true;
         if let Some(r) = self.resizing.as_mut() {

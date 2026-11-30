@@ -7,6 +7,7 @@
 
 pub mod backdrop;
 pub mod canvas_view;
+pub mod desk;
 pub mod labels;
 pub mod menu;
 pub mod minimap;

@@ -50,12 +50,16 @@ enum Job {
     Window(isize),
     /// An app, by its launch target (see `AppInfo`).
     App(String),
+    /// A file or folder on the desktop, by its path.
+    File(String),
 }
 
 struct Icons {
     cache: Mutex<HashMap<isize, Entry>>,
     /// Apps' icons; few, and kept for the whole run.
     apps: Mutex<HashMap<String, Entry>>,
+    /// Desktop files' icons, by path.
+    files: Mutex<HashMap<String, Entry>>,
     worker: Sender<Job>,
 }
 
@@ -110,6 +114,10 @@ pub fn start(fetched: impl Fn() + Send + 'static) {
                     let image = app_icon(&target).map(Arc::new);
                     lock(&icons.apps).insert(target, Entry::Done { image, fetched: Instant::now() });
                 }
+                Job::File(path) => {
+                    let image = file_icon(&path).map(Arc::new);
+                    lock(&icons.files).insert(path, Entry::Done { image, fetched: Instant::now() });
+                }
             }
             fetched();
         }
@@ -118,7 +126,12 @@ pub fn start(fetched: impl Fn() + Send + 'static) {
         log!("warning: no icon worker, labels show initials: {e}");
         return;
     }
-    let _ = ICONS.set(Icons { cache: Mutex::new(HashMap::new()), apps: Mutex::new(HashMap::new()), worker: tx });
+    let _ = ICONS.set(Icons {
+        cache: Mutex::new(HashMap::new()),
+        apps: Mutex::new(HashMap::new()),
+        files: Mutex::new(HashMap::new()),
+        worker: tx,
+    });
 }
 
 fn cache(icons: &Icons) -> MutexGuard<'_, HashMap<isize, Entry>> {
@@ -166,6 +179,116 @@ fn app_icon(target: &str) -> Option<RenderImage> {
         let image = render(info.hIcon);
         let _ = DestroyIcon(info.hIcon);
         image
+    }
+}
+
+/// Size desktop files' icons are rendered at: big enough for 48 px icons
+/// at 200% scale.
+const FILE_SIZE: i32 = 96;
+
+/// A desktop file's icon (or thumbnail, for pictures) if it's been fetched;
+/// otherwise asks the worker for it and returns None for now.
+pub fn file_icon_for(path: &str) -> Option<Arc<RenderImage>> {
+    let icons = ICONS.get()?;
+    let mut files = lock(&icons.files);
+    match files.get(path) {
+        Some(Entry::Done { image, .. }) => return image.clone(),
+        Some(Entry::Pending) => return None,
+        None => {}
+    }
+    if icons.worker.send(Job::File(path.to_string())).is_ok() {
+        files.insert(path.to_string(), Entry::Pending);
+    }
+    None
+}
+
+/// Forgets the icons of desktop files that are gone (or renamed).
+pub fn prune_files(live: &std::collections::HashSet<&str>) {
+    let Some(icons) = ICONS.get() else { return };
+    let mut files = lock(&icons.files);
+    let dead: Vec<String> = files.keys().filter(|p| !live.contains(p.as_str())).cloned().collect();
+    for p in dead {
+        if let Some(Entry::Done { image: Some(image), .. }) = files.remove(&p) {
+            bury(image);
+        }
+    }
+}
+
+/// What Explorer shows for the file, from the shell's image factory.
+fn file_icon(path: &str) -> Option<RenderImage> {
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SIIGBF_BIGGERSIZEOK};
+    unsafe {
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&windows::core::HSTRING::from(path), None).ok()?;
+        let bitmap = factory.GetImage(SIZE { cx: FILE_SIZE, cy: FILE_SIZE }, SIIGBF_BIGGERSIZEOK).ok()?;
+        let image = from_bitmap(bitmap);
+        let _ = DeleteObject(bitmap.into());
+        image
+    }
+}
+
+/// A 32-bit shell bitmap as a BGRA image with straight alpha, fitted into
+/// FILE_SIZE x FILE_SIZE (thumbnails keep their aspect).
+fn from_bitmap(bitmap: HBITMAP) -> Option<RenderImage> {
+    let (w, h, mut px) = unsafe {
+        let mut bm = BITMAP::default();
+        if GetObjectW(bitmap.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
+            return None;
+        }
+        let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let dc = CreateCompatibleDC(None);
+        let rows = GetDIBits(dc, bitmap, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteDC(dc);
+        if rows == 0 {
+            return None;
+        }
+        (w as u32, h as u32, px)
+    };
+    straighten(&mut px);
+    let image = image::RgbaImage::from_raw(w, h, px)?;
+    // Square on a FILE_SIZE canvas, centred, so every icon lays out alike.
+    let s = FILE_SIZE as u32;
+    let k = (s as f64 / w.max(h) as f64).min(1.0);
+    let (nw, nh) = (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1));
+    let scaled = if (nw, nh) == (w, h) { image } else { image::imageops::resize(&image, nw, nh, image::imageops::FilterType::Triangle) };
+    let mut out = image::RgbaImage::new(s, s);
+    image::imageops::overlay(&mut out, &scaled, ((s - nw) / 2) as i64, ((s - nh) / 2) as i64);
+    Some(RenderImage::new(vec![image::Frame::new(out)]))
+}
+
+/// Shell bitmaps come premultiplied (icons) or with no alpha at all
+/// (some thumbnails): make the alpha straight, or opaque if there's none.
+fn straighten(px: &mut [u8]) {
+    let chunks = px.as_chunks_mut::<4>().0;
+    if chunks.iter().all(|p| p[3] == 0) {
+        chunks.iter_mut().for_each(|p| p[3] = 255);
+        return;
+    }
+    // A colour above its alpha means it wasn't premultiplied.
+    if chunks.iter().any(|p| p[..3].iter().any(|&c| c > p[3])) {
+        return;
+    }
+    for p in chunks.iter_mut().filter(|p| p[3] != 0 && p[3] != 255) {
+        let a = p[3] as u32;
+        for c in &mut p[..3] {
+            *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
     }
 }
 
@@ -338,6 +461,22 @@ fn render(icon: HICON) -> Option<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_alpha_is_straightened() {
+        // Premultiplied: half-transparent grey.
+        let mut px = vec![64, 64, 64, 128, 0, 0, 0, 0];
+        straighten(&mut px);
+        assert_eq!(px, vec![128, 128, 128, 128, 0, 0, 0, 0]);
+        // No alpha at all: opaque.
+        let mut px = vec![10, 20, 30, 0];
+        straighten(&mut px);
+        assert_eq!(px, vec![10, 20, 30, 255]);
+        // Already straight (a colour above its alpha): left alone.
+        let mut px = vec![200, 10, 10, 100];
+        straighten(&mut px);
+        assert_eq!(px, vec![200, 10, 10, 100]);
+    }
 
     #[test]
     fn every_atlas_frees_a_gone_image_once() {

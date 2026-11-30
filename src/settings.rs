@@ -109,6 +109,16 @@ pub struct Settings {
     pub corner_tr: GestureAction,
     pub corner_bl: GestureAction,
     pub corner_br: GestureAction,
+
+    // ---- desktop files, Show Desktop and takeover mode ----
+    /// The desktop's files are drawn on the canvas floor (in the "desktop"
+    /// region) instead of by Explorer, whose own desktop icons hide.
+    pub desktop_on_canvas: bool,
+    /// Apeiron takes over from Windows: the taskbar auto-hides, Win+Tab is
+    /// the overview, Win+D is Show Desktop, and Windows' own three- and
+    /// four-finger touchpad gestures are off so Apeiron gets them. All put
+    /// back on quit or pause.
+    pub takeover: bool,
 }
 
 /// What a custom gesture does.
@@ -155,7 +165,7 @@ impl GestureAction {
             GestureAction::NextDesktop => "Next desktop",
             GestureAction::PrevDesktop => "Previous desktop",
             GestureAction::TaskView => "Task View",
-            GestureAction::ShowDesktop => "Show desktop",
+            GestureAction::ShowDesktop => "Show Desktop",
         }
     }
 }
@@ -216,6 +226,9 @@ impl Default for Settings {
             corner_tr: GestureAction::Nothing,
             corner_bl: GestureAction::Nothing,
             corner_br: GestureAction::Nothing,
+            // ---- desktop files, Show Desktop and takeover mode ----
+            desktop_on_canvas: true,
+            takeover: false,
         }
     }
 }
@@ -406,6 +419,8 @@ mod tests {
             corner_tr: GestureAction::Nothing,
             corner_bl: GestureAction::TaskView,
             corner_br: GestureAction::ShowDesktop,
+            desktop_on_canvas: false,
+            takeover: true,
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&Settings::default().to_json()), Settings::default());

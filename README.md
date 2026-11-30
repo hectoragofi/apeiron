@@ -61,6 +61,8 @@ Middle click, the back/forward side buttons and the four screen corners can each
 - **Smart camera.** Flicks stop on the next window, landing frames the window you land on, pinches snap to fit a window or group, and zoomed-out pans settle on groups. Each one can be turned off in Settings.
 - **Remembers your layout** between sessions. Or tidy everything into rows on every start (**Settings › Canvas › Tidy up on launch**).
 - **Search, labels and tidy** for when the canvas gets crowded.
+- **Your desktop on the canvas.** The files on your desktop lie on the canvas where the screen first was, and pan and zoom with everything else. Double-click opens, drag moves, `F2` or a slow second click renames, `Delete` sends to the Recycle Bin, right-click gives the usual Explorer menu, and dragging a file onto an app hands it over. **Show Desktop** (pick it for a gesture, mouse button or corner) flies there and, again, back. Turn it off in **Settings › General › Desktop**.
+- **Takeover mode** (off by default, **Settings › General › Desktop**): the taskbar auto-hides, `Win` `Tab` opens the overview, `Win` `D` is Show Desktop, and Windows' own three- and four-finger touchpad gestures are switched to Nothing so Apeiron gets them. The original settings are kept in `%APPDATA%\Apeiron\takeover.json` and put back when Apeiron quits, is paused, or crashes (the watchdog, the next start or `apeiron rescue` does it).
 - **Tray icon, settings and autostart.**
 
 ## Install
@@ -82,7 +84,7 @@ Four-finger gestures stay with Windows, so desktop switching still works.
 
 ## Safe by design
 
-Apeiron only moves windows. It never changes your system. Anything parked off-screen comes back when you quit, when the app crashes, or when it's killed (a small watchdog process handles that). If all else fails:
+Apeiron only moves windows. The only system settings it touches are the ones above (desktop icons, and in takeover mode the taskbar and touchpad gestures), and it writes down the originals before it does. Anything parked off-screen comes back when you quit, when the app crashes, or when it's killed (a small watchdog process handles that). If all else fails:
 
 ```sh
 apeiron rescue

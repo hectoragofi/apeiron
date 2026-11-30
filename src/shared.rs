@@ -253,6 +253,9 @@ pub enum Command {
     /// A request from an IPC client (see `crate::ipc`).
     Ipc(crate::ipc::IpcCall),
     Quit,
+    /// Left button down on the desktop (the background window), screen
+    /// pixels: a desktop file, or empty canvas (`clicks` counts a double click).
+    DeskPress { x: f64, y: f64, additive: bool, clicks: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
