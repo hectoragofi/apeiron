@@ -1,5 +1,6 @@
 //! Touchpad and mouse input on the canvas: fingers become camera motion,
-//! taps and four-finger swipes; clicks drag windows, draw a marquee or pan,
+//! taps, spreads and four-finger swipes; clicks step into windows, drag
+//! them (pushing others aside, settling on the grid), draw a marquee or pan,
 //! and the wheel pans or zooms.
 
 use std::time::Instant;
@@ -11,10 +12,14 @@ use crate::engine::touchpad::Contact;
 use crate::engine::{mouse, snap, wins};
 use crate::shared::{EDGE_B, EDGE_L, EDGE_R, EDGE_T};
 
+use crate::settings::{GestureAction, GestureStyle};
+use crate::ui::theme;
+
 use super::{
     cursor, Canvas, CORNER, FINGERS_GONE_SECS, GRIP, HOVER_FOCUS_MS, MAX_ZOOM, MIN_H, MIN_W, MOUSE_ZOOM_STEP,
-    RESIZE_TAIL, SNAP, SWIPE4_PX, TAP_SLOP, TAP_TIME, TIMER_HOVER, TIMER_WHEEL, WHEEL_IDLE_MS, WHEEL_QUIET_SECS,
+    RESIZE_TAIL, SNAP, SWIPE4_PX, TIMER_HOVER, TIMER_WHEEL, WHEEL_IDLE_MS, WHEEL_QUIET_SECS,
 };
+use super::camera::WinMove;
 use super::gesture::{centroid, wheel_accepts, Gesture, GestureKind, Motion};
 use super::resize::Resizing;
 use super::thumbs::vis_screen_rect;
@@ -57,16 +62,40 @@ impl Marquee {
     }
 }
 
-/// A four-finger touch that's ours (Windows' own four-finger gestures are off).
+/// A four-finger swipe under the classic scheme, when it's ours (Windows'
+/// own four-finger gestures are off).
 pub(super) struct Swipe4 {
     /// Centroid it's measured from, and with how many fingers.
     start: (f64, f64),
     n: usize,
-    since: Instant,
-    /// Farthest the centroid got from `start` (px).
-    travel: f64,
     /// It has done its thing (a swipe fires once).
     done: bool,
+}
+
+/// What the fingers on the pad are under the canvas scheme, from the first
+/// one down until every one has lifted.
+#[derive(Default)]
+pub(super) struct Touch {
+    /// Four or more came down: the hand drags, pinches or spreads, and
+    /// fewer fingers later in the same touch do nothing more.
+    four: bool,
+    /// And they're Apeiron's: Windows' own four-finger gestures are off.
+    ours: bool,
+    /// It spread (Show Desktop): the rest of the touch is spent.
+    spent: bool,
+    /// Two fingers over a window turned out to be the app's: a scroll, or
+    /// a pinch in.
+    app: bool,
+}
+
+/// Who two or three fingers belong to, frame by frame.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Nobody,
+    /// The canvas: they pan and pinch it.
+    Canvas,
+    /// Over a window at 1:1: the app's, unless they pinch out.
+    Watch,
 }
 
 impl Canvas {
@@ -82,12 +111,164 @@ impl Canvas {
         let n = fingers.len();
         let now = Instant::now();
         let lifted = self.last_touch.is_none_or(|t| (now - t).as_secs_f64() > FINGERS_GONE_SECS);
-        self.taps(fingers, now, lifted);
+        if lifted {
+            self.taps.reset();
+        }
+        if let Some(k) = self.taps.feed(now, fingers, self.gesture.engaged) {
+            self.tapped(k);
+        }
         self.last_touch = Some(now);
         if n == 0 || lifted {
             self.swipe_block = false;
             self.swipe4 = None;
+            self.touch = Touch::default();
         }
+        if self.cfg().gesture_style == GestureStyle::Canvas {
+            self.canvas_fingers(fingers, now);
+        } else {
+            self.classic_fingers(fingers, now);
+        }
+    }
+
+    /// The canvas scheme: two fingers scroll and pinch the canvas wherever
+    /// it shows (over a window at 1:1 they're the app's, unless they pinch
+    /// out), three do so from anywhere if that's on, and four drag it from
+    /// anywhere, pinch it, or spread for Show Desktop.
+    fn canvas_fingers(&mut self, fingers: &[Contact], now: Instant) {
+        let n = fingers.len();
+        let cfg = self.cfg();
+        if n >= 4 && !self.touch.four {
+            self.touch.four = true;
+            self.touch.ours = !wins::os_four_finger();
+            if self.touch.ours {
+                // Fingers that landed first carry on into the four-finger
+                // gesture (it decides again with the new finger).
+                self.gesture.level = true;
+            } else {
+                // Windows' own: whatever fewer fingers started is undone.
+                self.abort_motion();
+                self.gesture = Gesture::default();
+            }
+        }
+        if self.touch.four {
+            mouse::set_pinch_guard(mouse::GUARD_OFF);
+            if n < 4 || !self.touch.ours || self.touch.spent || self.paused {
+                // The first finger lifting lets go of the drag, flick and all.
+                if self.gesture.engaged {
+                    self.gesture_end();
+                }
+                self.gesture = Gesture::default();
+                return;
+            }
+            self.drive(fingers, now, true);
+            return;
+        }
+        let role = match n {
+            3 if cfg.three_finger => Role::Canvas,
+            2 if !cfg.two_finger_canvas || self.touch.app => Role::Nobody,
+            // Over a picture in picture tile two fingers resize it.
+            2 if !self.gesture.engaged && self.cursor_on_pip() => Role::Nobody,
+            2 if self.gesture.engaged || (self.overview && self.shown) || self.cursor_on_canvas() => Role::Canvas,
+            2 => Role::Watch,
+            _ => Role::Nobody,
+        };
+        if role == Role::Nobody || self.paused {
+            mouse::set_pinch_guard(mouse::GUARD_OFF);
+            if self.gesture.engaged {
+                self.gesture_end();
+            }
+            self.gesture = Gesture::default();
+            return;
+        }
+        if role == Role::Watch {
+            return self.watch(fingers, now);
+        }
+        // A pinch the canvas took from an app stays the canvas's.
+        mouse::set_pinch_guard(if n == 2 && self.gesture.engaged { mouse::GUARD_OWN } else { mouse::GUARD_OFF });
+        self.drive(fingers, now, false);
+    }
+
+    /// Two fingers over a window at 1:1: left to the app (its scroll, its
+    /// own zoom in) unless they pinch out, which zooms out to the canvas.
+    /// Meanwhile the mouse hook holds back the app's pinch out.
+    fn watch(&mut self, fingers: &[Contact], now: Instant) {
+        mouse::set_pinch_guard(mouse::GUARD_WATCH);
+        let motion = self.gesture.feed(now, fingers);
+        if self.gesture.kind == GestureKind::Undecided {
+            return;
+        }
+        match motion {
+            Some(Motion::Zoom(f)) if f < 1.0 => {
+                self.take_over();
+                self.apply_motion(motion);
+            }
+            _ => {
+                self.touch.app = true;
+                self.gesture = Gesture::default();
+                mouse::set_pinch_guard(mouse::GUARD_OFF);
+            }
+        }
+    }
+
+    /// The mouse hook held back an app's pinch out under watched fingers:
+    /// Windows already knows they pinch, so the canvas takes them now.
+    pub(super) fn pinch_hint(&mut self) {
+        let watching = self.gesture.prev.len() == 2 && !self.gesture.engaged && !self.touch.app && !self.touch.four;
+        if !watching || self.paused || !self.fingers_down() || self.cfg().gesture_style != GestureStyle::Canvas {
+            return;
+        }
+        if let Some(Motion::Zoom(f)) = self.gesture.force_zoom(Instant::now()) {
+            self.take_over();
+            self.apply_motion(Some(Motion::Zoom(f.min(1.0))));
+        }
+    }
+
+    /// Fingers that move the canvas: decided, they own the camera.
+    fn drive(&mut self, fingers: &[Contact], now: Instant, four: bool) {
+        let was = self.gesture.kind;
+        let motion = self.gesture.feed(now, fingers);
+        if was == GestureKind::Undecided && self.gesture.kind != GestureKind::Undecided {
+            if four && self.gesture.kind == GestureKind::Zoom && self.gesture.opened == Some(true) {
+                // Thumb and fingers spreading apart: Show Desktop, once.
+                self.touch.spent = true;
+                self.gesture = Gesture::default();
+                if self.shown && !self.overview && self.anim.is_none() {
+                    let (x, y) = self.origin;
+                    self.animate_to(x, y, 1.0, true, None);
+                }
+                self.run_gesture(GestureAction::ShowDesktop);
+                return;
+            }
+            self.take_over();
+        }
+        self.apply_motion(motion);
+    }
+
+    /// The fingers own the camera now: a glide still running (the last
+    /// flick, a fly-to) or a pending hide gives way.
+    fn take_over(&mut self) {
+        self.gesture.anchor = cursor();
+        self.cancel_anim();
+        self.cancel_hide();
+        self.drag = None;
+        self.begin();
+    }
+
+    fn apply_motion(&mut self, motion: Option<Motion>) {
+        let cfg = self.cfg();
+        match motion {
+            Some(Motion::Pan(dx, dy)) => self.pan(dx * cfg.pan_speed, dy * cfg.pan_speed),
+            Some(Motion::Zoom(f)) => self.zoom_about(f.powf(cfg.pinch_speed), self.gesture.anchor),
+            None => return,
+        }
+        self.queue_view();
+    }
+
+    /// The classic scheme: three fingers from anywhere, two over the canvas,
+    /// four-finger swipes doing what they're set to.
+    fn classic_fingers(&mut self, fingers: &[Contact], now: Instant) {
+        let n = fingers.len();
+        mouse::set_pinch_guard(mouse::GUARD_OFF);
         if n >= 4 {
             // Whatever three fingers started is undone, and they're ignored
             // until every finger lifts. The swipe itself is Windows' unless
@@ -105,7 +286,7 @@ impl Canvas {
                         let (x, y) = self.origin;
                         self.animate_to(x, y, 1.0, true, None);
                     }
-                    self.swipe4 = Some(Swipe4 { start: centroid(fingers), n, since: now, travel: 0.0, done: false });
+                    self.swipe4 = Some(Swipe4 { start: centroid(fingers), n, done: false });
                 }
             }
             self.gesture = Gesture::default();
@@ -131,23 +312,7 @@ impl Canvas {
             self.gesture = Gesture::default();
             return;
         }
-        let was = self.gesture.kind;
-        let motion = self.gesture.feed(now, fingers);
-        if was == GestureKind::Undecided && self.gesture.kind != GestureKind::Undecided {
-            self.gesture.anchor = cursor();
-            // The fingers own the camera now: a glide still running (the
-            // last flick, a fly-to) or a pending hide gives way.
-            self.cancel_anim();
-            self.cancel_hide();
-            self.drag = None;
-            self.begin();
-        }
-        match motion {
-            Some(Motion::Pan(dx, dy)) => self.pan(dx * cfg.pan_speed, dy * cfg.pan_speed),
-            Some(Motion::Zoom(f)) => self.zoom_about(f.powf(cfg.pinch_speed), self.gesture.anchor),
-            None => return,
-        }
-        self.queue_view();
+        self.drive(fingers, now, false);
     }
 
     /// A four-finger swipe does what it's set to in Settings (by default:
@@ -161,7 +326,6 @@ impl Canvas {
             return;
         }
         let (dx, dy) = (c.0 - sw.start.0, c.1 - sw.start.1);
-        sw.travel = sw.travel.max(dx.hypot(dy));
         if sw.done || dx.hypot(dy) < SWIPE4_PX {
             return;
         }
@@ -176,44 +340,22 @@ impl Canvas {
         self.run_gesture(action);
     }
 
-    /// Taps: four fingers (when they're ours) or three, down and up quickly
-    /// without moving, run what they're set to.
-    fn taps(&mut self, fingers: &[Contact], now: Instant, lifted: bool) {
-        let n = fingers.len();
-        if lifted {
-            self.tap3 = None;
-        }
-        // Four: judged as soon as the first finger lifts.
-        if n < 4 {
-            if let Some(sw) = self.swipe4.as_mut().filter(|sw| !sw.done) {
-                sw.done = true;
-                if now - sw.since < TAP_TIME && sw.travel < TAP_SLOP && !lifted {
-                    let a = self.cfg().four_tap;
-                    self.run_gesture(a);
-                }
-            }
-        }
-        match (n, self.tap3.as_mut()) {
-            (3, None) => {
-                self.tap3 = Some((now, centroid(fingers), 0.0));
-            }
-            (3, Some((_, start, travel))) => {
-                let c = centroid(fingers);
-                *travel = travel.max((c.0 - start.0).hypot(c.1 - start.1));
-                if self.gesture.engaged {
-                    *travel = f64::INFINITY;
-                }
-            }
-            (n, Some(&mut (since, _, travel))) if n < 3 => {
-                self.tap3 = None;
-                if now - since < TAP_TIME && travel < TAP_SLOP {
-                    let a = self.cfg().three_tap;
-                    self.run_gesture(a);
-                }
-            }
-            (n, Some(_)) if n > 3 => self.tap3 = None,
-            _ => {}
-        }
+    /// A tap of `k` fingers. Four only count when they're ours: under the
+    /// canvas scheme a four-finger tap opens the overview, and again steps
+    /// back into the window it came from, unless it's set to something else.
+    fn tapped(&mut self, k: usize) {
+        let cfg = self.cfg();
+        let canvas = cfg.gesture_style == GestureStyle::Canvas;
+        let action = match k {
+            3 => cfg.three_tap,
+            4.. if canvas && self.touch.ours => match cfg.four_tap {
+                GestureAction::Nothing => GestureAction::ToggleOverview,
+                a => a,
+            },
+            4.. if !canvas && self.swipe4.is_some() => cfg.four_tap,
+            _ => return,
+        };
+        self.run_gesture(action);
     }
 
     /// Whether fingers that drive the canvas are resting on the pad; they
@@ -275,6 +417,10 @@ impl Canvas {
             return;
         }
         let target = self.hit(p).map(|i| self.wins[i].id());
+        // Desktop files lie on the canvas floor, under every window.
+        if target.is_none() && self.desk_press(p, additive) {
+            return;
+        }
         // A press on empty canvas lets a glide back to real windows finish
         // (often a tap right after a swipe); anything else takes over.
         if target.is_none() && self.anim.as_ref().is_some_and(|a| a.commit) {
@@ -287,6 +433,7 @@ impl Canvas {
             Some(id) => self.stuck_with(id),
             None => Vec::new(),
         };
+        self.push_skip = self.stacked_under(&group);
         // In the overview a drag over empty canvas draws a selection box;
         // elsewhere it pans.
         let marquee = (target.is_none() && self.overview).then(|| {
@@ -308,6 +455,9 @@ impl Canvas {
     }
 
     pub(super) fn mouse_move(&mut self, p: (f64, f64)) {
+        if self.desk_move(p) {
+            return;
+        }
         let Some(d) = self.drag.as_mut() else {
             self.set_hover(p);
             return;
@@ -390,6 +540,9 @@ impl Canvas {
                     w.x += nudge.0;
                     w.y += nudge.1;
                 }
+                if self.cfg().push_aside && !free && far {
+                    self.push_aside(&group);
+                }
                 // One window dragged by itself onto another's title bar or
                 // label joins its tabs.
                 let drop = if group.len() == 1 { self.tab_drop_at(p, id) } else { None };
@@ -404,6 +557,9 @@ impl Canvas {
     }
 
     pub(super) fn mouse_up(&mut self) {
+        if self.desk_up() {
+            return;
+        }
         let Some(d) = self.drag.take() else { return };
         self.dirty = true;
         if let Some(r) = self.resizing.as_mut() {
@@ -429,7 +585,7 @@ impl Canvas {
                 self.selected.clear();
                 if let Some(i) = self.index(id) {
                     if self.overview {
-                        self.focus(i);
+                        self.click_window(i, d.last);
                     } else {
                         // Near 1:1 the thumbnail is the window: just land on it.
                         let h = self.wins[i].hwnd;
@@ -442,6 +598,7 @@ impl Canvas {
         if let (Some(id), Some(at)) = (d.target, d.tab_drop) {
             self.make_tabs(&[at, id], id, at);
         }
+        let onto_grid = self.grid_moves(&d);
         // Outside the overview nothing else would ever settle the canvas. A
         // window just dropped near 1:1 stays where it was put (no framing)
         // and gets the focus.
@@ -454,6 +611,72 @@ impl Canvas {
                 }
                 None => self.settle(0.0, 0.0),
             }
+        }
+        self.glide_windows(onto_grid);
+    }
+
+    /// Where a dropped window (and the ones moving with it) settles onto
+    /// the grid, when the grid is on: along the axes no guide is holding,
+    /// and not with Alt held, nor when it went into tabs.
+    fn grid_moves(&self, d: &Drag) -> Vec<WinMove> {
+        let free = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+        let cfg = self.cfg();
+        let grid = crate::ui::backdrop::grid_shown(&cfg);
+        if !grid || !cfg.window_snap || free || d.target.is_none() || d.tab_drop.is_some() || d.moved < 4.0 {
+            return Vec::new();
+        }
+        let mine: Vec<snap::Rect> = self.wins.iter().filter(|w| d.group.contains(&w.id())).map(|w| w.vis()).collect();
+        let Some(hull) = snap::hull(&mine) else { return Vec::new() };
+        // A vertical guide holds x, a horizontal one y.
+        let held_x = d.guides.iter().any(|g| g.0 == g.2);
+        let held_y = d.guides.iter().any(|g| g.1 == g.3);
+        let (ox, oy) = snap::to_grid(hull, theme::GRID_STEP, (!held_x, !held_y));
+        if ox.abs() < 0.5 && oy.abs() < 0.5 {
+            return Vec::new();
+        }
+        self.wins
+            .iter()
+            .filter(|w| d.group.contains(&w.id()))
+            .map(|w| (w.id(), (w.x, w.y), (w.x + ox, w.y + oy)))
+            .collect()
+    }
+
+    /// Windows already overlapping `group` as a drag of it begins: stacked
+    /// on purpose, so pushing leaves them be.
+    fn stacked_under(&self, group: &[isize]) -> Vec<isize> {
+        let mine: Vec<snap::Rect> = self.wins.iter().filter(|w| group.contains(&w.id())).map(|w| w.vis()).collect();
+        let overlaps = |a: snap::Rect, b: snap::Rect| a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3;
+        self.wins
+            .iter()
+            .filter(|w| !group.contains(&w.id()) && mine.iter().any(|&m| overlaps(m, w.vis())))
+            .map(|w| w.id())
+            .collect()
+    }
+
+    /// The dragged `group` shoves the windows it runs into out of its way;
+    /// they ease after it (see `ease_pushes`) and stay where they land.
+    fn push_aside(&mut self, group: &[isize]) {
+        let mut rects = Vec::with_capacity(self.wins.len());
+        let (mut pinned, mut skip) = (Vec::new(), Vec::new());
+        for w in &self.wins {
+            let id = w.id();
+            // Windows already on their way are pushed from where they're going.
+            let (x, y) = self.pushes.iter().find(|p| p.0 == id).map_or((w.x, w.y), |p| p.1);
+            let (l, t, r, b) = w.inset;
+            rects.push((x + l, y + t, w.w - l - r, w.h - t - b));
+            pinned.push(group.contains(&id));
+            skip.push(self.push_skip.contains(&id) || w.maximized);
+        }
+        let moved = snap::separate(&mut rects, &pinned, &skip, self.cfg().gap);
+        for (i, w) in self.wins.iter().enumerate().filter(|&(i, _)| moved[i]) {
+            let to = (rects[i].0 - w.inset.0, rects[i].1 - w.inset.1);
+            match self.pushes.iter_mut().find(|p| p.0 == w.id()) {
+                Some(p) => p.1 = to,
+                None => self.pushes.push((w.id(), to)),
+            }
+        }
+        if !self.pushes.is_empty() {
+            self.ticker.start();
         }
     }
 
@@ -618,6 +841,7 @@ impl Canvas {
                 self.end_live();
                 self.set_hover(p);
             }
+            mouse::PINCH_OUT => self.pinch_hint(),
             mouse::PAN_START => self.pan_start(p),
             mouse::PAN_MOVE => self.mouse_move(p),
             mouse::PAN_ZOOM => {

@@ -32,6 +32,8 @@ pub struct CanvasView {
     pressed: Rc<Cell<bool>>,
     /// The same for the middle button (panning).
     middle: Rc<Cell<bool>>,
+    /// The same for the left button on the background (desktop files).
+    left: Rc<Cell<bool>>,
     /// The wallpaper last painted, freed from the atlas once replaced.
     wallpaper: Option<Arc<crate::wallpaper::Wallpaper>>,
 }
@@ -45,6 +47,7 @@ impl CanvasView {
             focus: cx.focus_handle(),
             pressed: Rc::new(Cell::new(false)),
             middle: Rc::new(Cell::new(false)),
+            left: Rc::new(Cell::new(false)),
             wallpaper: None,
         }
     }
@@ -91,6 +94,7 @@ impl Render for CanvasView {
         self.shared.frame_drawn();
         // A cheap clone; the engine can publish again while this frame builds.
         let snap = self.shared.snap();
+        crate::wallpaper::follow(crate::wallpaper::Source::of(&settings));
         self.forget_old_wallpaper(window);
         let live: Vec<&WinInfo> =
             snap.windows.iter().chain(&snap.minimized).chain(&snap.away).chain(snap.tabs.iter().flat_map(|t| &t.tabs)).collect();
@@ -98,18 +102,13 @@ impl Render for CanvasView {
         let atlas = if self.role == Role::Overlay { crate::icons::Atlas::Overlay } else { crate::icons::Atlas::Desktop };
         crate::icons::free_gone(atlas, window);
 
-        let (backdrop_snap, backdrop_settings) = (snap.clone(), settings.clone());
         let mut root = div()
             .size_full()
             .relative()
             .bg(theme::color(theme::BG))
-            .child(
-                canvas(|_, _, _| (), move |bounds, _, window, _| {
-                    backdrop::paint(bounds, window, &backdrop_snap, &backdrop_settings, scale)
-                })
-                .absolute()
-                .size_full(),
-            );
+            .child(backdrop::element(&snap, &settings, scale))
+            // The desktop's files lie on the canvas floor, under everything else.
+            .children(super::desk::render(&snap, scale));
 
         // On the desktop too: a mouse wheel zooms out into the canvas, a
         // touchpad scroll pans it.
@@ -135,13 +134,34 @@ impl Render for CanvasView {
                     pan_move.send(Command::MouseMove { x, y });
                 }
             });
-            // Double click on the desktop: the overview.
-            let overview = self.engine.clone();
-            root = root.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, _| {
-                if ev.click_count == 2 {
-                    overview.send(Command::ToggleOverview);
-                }
-            });
+            // A press on the desktop: a desktop file (select, drag, open),
+            // or empty canvas (a double click is the overview).
+            let (press, left_down, left_move, dragged) =
+                (self.engine.clone(), self.left.clone(), self.left.clone(), self.engine.clone());
+            if snap.menu.is_none() {
+                root = root.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, _| {
+                    let (x, y) = phys(ev.position, scale);
+                    left_down.set(true);
+                    let additive = ev.modifiers.control || ev.modifiers.shift;
+                    press.send(Command::DeskPress { x, y, additive, clicks: ev.click_count });
+                });
+            }
+            root = root
+                .on_mouse_move(move |ev: &MouseMoveEvent, _, _| {
+                    if !left_move.get() {
+                        return;
+                    }
+                    // The button came up somewhere we didn't hear about
+                    // (a drag into an app takes the mouse).
+                    if !ev.dragging() {
+                        left_move.set(false);
+                        dragged.send(Command::MouseUp);
+                        return;
+                    }
+                    let (x, y) = phys(ev.position, scale);
+                    dragged.send(Command::MouseMove { x, y });
+                })
+                .child(release_listener(self.left.clone(), self.engine.clone()));
         }
 
         if self.role == Role::Overlay {
@@ -231,7 +251,7 @@ impl CanvasView {
         };
         if !same {
             if let Some(old) = self.wallpaper.take() {
-                for quad in &old.quads {
+                for quad in old.quads.iter().chain(&old.blurred) {
                     let _ = window.drop_image(quad.clone());
                 }
             }

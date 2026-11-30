@@ -522,6 +522,7 @@ pub fn send_home(h: HWND, n: usize, wait: bool) {
 /// even if it's hidden now. Stateless apart from that record, so the
 /// watchdog and the `rescue` CLI can run it after we're gone.
 pub fn rescue_all() -> usize {
+    lower_raised();
     let parked = load_parked();
     let mons = monitors();
     let mut n = 0;
@@ -607,6 +608,44 @@ pub fn save_parked(parked: &HashSet<isize>) {
 
 pub fn clear_parked() {
     save_parked(&HashSet::new());
+    save_raised(&HashSet::new());
+}
+
+fn raised_path() -> PathBuf {
+    data_dir().join("raised.txt")
+}
+
+/// Records the windows we made topmost (picture in picture), so a rescue
+/// puts them back to normal even after a crash.
+pub fn save_raised(raised: &HashSet<isize>) {
+    let path = raised_path();
+    let result = if raised.is_empty() {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        std::fs::write(&path, raised.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("
+"))
+    };
+    if let Err(e) = result {
+        log!("couldn't update {}: {e}", path.display());
+    }
+}
+
+/// Windows recorded as made topmost by us go back to normal.
+fn lower_raised() {
+    let raised: Vec<isize> = std::fs::read_to_string(raised_path())
+        .map(|s| s.lines().filter_map(|l| l.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    for id in raised {
+        let h = HWND(id as *mut _);
+        unsafe {
+            if IsWindow(Some(h)).as_bool() && !is_ours(h) {
+                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

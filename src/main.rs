@@ -10,6 +10,7 @@ macro_rules! log {
 
 mod apps;
 mod autostart;
+mod desk;
 mod engine;
 mod hotkey;
 mod icons;
@@ -18,6 +19,8 @@ mod layout;
 mod safety;
 mod settings;
 mod shared;
+mod takeover;
+mod slots;
 mod tray;
 mod ui;
 mod update;
@@ -101,6 +104,7 @@ fn main() {
     tray::remove();
 
     let n = engine::wins::rescue_all();
+    takeover::restore_all();
     log!("bye ({n} windows brought back on screen)");
     update::finish();
 }

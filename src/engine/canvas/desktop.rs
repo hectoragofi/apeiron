@@ -300,6 +300,11 @@ impl Canvas {
         if self.hidden_tab_activated(h) {
             return;
         }
+        // Likewise a window in picture in picture: back it comes.
+        self.raise_pips();
+        if self.pip_activated(h) {
+            return;
+        }
         // On the overlay (a live window clicked into, say): the focus ring
         // follows, the camera stays.
         if self.shown {
@@ -361,6 +366,7 @@ impl Canvas {
             crate::wallpaper::reload();
         }
         (self.sw, self.sh) = (sw, sh);
+        self.relayout_pips();
         self.shared.emit(UiEvent::Screen);
         self.update_view();
     }
@@ -381,6 +387,7 @@ impl Canvas {
         self.gesture = Gesture::default();
         self.pending_focus = None;
         self.go_home(true);
+        crate::takeover::restore_all();
     }
 
     /// Lets go of a minimized or hidden window's spot: its placeholder goes,
@@ -400,13 +407,11 @@ impl Canvas {
         self.keys_applied = None;
         self.apply_keys();
         if paused {
-            if self.overview {
-                self.leave_overview();
-            } else if self.shown && !self.anim.as_ref().is_some_and(|a| a.commit) {
-                // Mid-gesture: land where the camera is rather than undo it.
-                self.land(self.cam_x, self.cam_y, None);
-            }
+            // Off from the tray: every window back at 1:1, none out of reach.
+            let n = self.all_back_on_screen();
+            log!("paused ({n} windows brought on screen)");
         }
+        self.sync_system();
         self.show_bg();
         self.dirty = true;
     }
@@ -415,6 +420,7 @@ impl Canvas {
     /// plain windows at 1:1, none left out of reach, the canvas desktop gone.
     pub(super) fn canvas_mode_changed(&mut self) {
         if !self.settings.canvas {
+            self.release_pips();
             if self.shown {
                 self.cancel_anim();
                 (self.cam_x, self.cam_y) = self.origin;
@@ -610,7 +616,7 @@ impl Canvas {
         let mut opened: Vec<isize> = Vec::new();
         let mut fresh = false;
         for h in wins::app_windows(false) {
-            if self.wins.iter().chain(&self.tabbed).any(|w| w.hwnd == h) {
+            if self.wins.iter().chain(&self.tabbed).any(|w| w.hwnd == h) || self.is_pipped(h.0 as isize) {
                 continue;
             }
             let Some(r) = wins::window_rect(h) else { continue };
@@ -651,6 +657,8 @@ impl Canvas {
         if !changed {
             return;
         }
+        // Apps a layout restore started again: their windows take their spots.
+        self.claim_relaunched(&opened, false);
         self.prune_away();
         self.prune_tabs();
         self.selected.retain(|id| self.wins.iter().any(|w| w.id() == *id));
@@ -714,7 +722,7 @@ impl Canvas {
         let mut arrived: Vec<isize> = Vec::new();
         let mut seen: Vec<bool> = Vec::new();
         for h in wins::app_windows(true) {
-            if self.is_hidden_tab(h.0 as isize) {
+            if self.is_hidden_tab(h.0 as isize) || self.is_pipped(h.0 as isize) {
                 continue;
             }
             let maximized = unsafe { IsZoomed(h).as_bool() };
@@ -870,7 +878,7 @@ impl Canvas {
 
     /// Moves real window `i` to its canvas spot; returns whether its
     /// out-of-reach status changed.
-    fn place_one(&mut self, i: usize, wait: bool) -> bool {
+    pub(super) fn place_one(&mut self, i: usize, wait: bool) -> bool {
         let w = &mut self.wins[i];
         // Windows stops honouring coordinates past roughly +-32k.
         let x = (w.x - self.cam_x).round().clamp(-30000.0, 30000.0) as i32;
@@ -948,6 +956,7 @@ impl Canvas {
     /// Place the real windows, then hide the overlay once they've had a
     /// moment to get there.
     pub(super) fn commit(&mut self, focus: Option<HWND>) {
+        self.finish_pushes();
         self.peek = None;
         self.end_live();
         self.zoom = 1.0;
@@ -977,6 +986,8 @@ impl Canvas {
     /// shut down.
     pub(super) fn quit(&mut self) {
         self.quitting = true;
+        self.sync_system();
+        crate::takeover::restore_all();
         keys::set_switcher_enabled(false);
         mouse::configure(&self.cfg(), false);
         self.cancel_anim();
@@ -993,6 +1004,10 @@ impl Canvas {
     /// The exit path: back to zoom 1 at the origin with real windows placed,
     /// the layout saved, the overlay down, and nothing left out of reach.
     fn go_home(&mut self, wait: bool) {
+        // Tiles go first: their windows back at their spots, to be placed;
+        // windows still easing out of a drag's way land where they're going.
+        self.release_pips();
+        self.finish_pushes();
         if self.shown || self.zoom != 1.0 {
             (self.cam_x, self.cam_y) = self.origin;
             self.zoom = 1.0;

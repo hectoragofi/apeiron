@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::time::Duration;
 
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
@@ -16,9 +16,16 @@ const ID_OVERVIEW: &str = "overview";
 const ID_FIND: &str = "find";
 const ID_TIDY: &str = "tidy";
 const ID_SETTINGS: &str = "settings";
+const ID_MANUAL: &str = "manual";
 const ID_PAUSE: &str = "pause";
 const ID_UPDATE: &str = "update";
 const ID_QUIT: &str = "quit";
+/// Layout slots: save into the next free one; restore, save to and delete
+/// slot N (the id ends in N).
+const ID_SLOT_SAVE: &str = "slot_save";
+const ID_SLOT_RESTORE: &str = "slot_restore_";
+const ID_SLOT_SAVE_TO: &str = "slot_save_to_";
+const ID_SLOT_DELETE: &str = "slot_delete_";
 
 struct State {
     icon: TrayIcon,
@@ -27,6 +34,8 @@ struct State {
     pause: MenuItem,
     paused: bool,
     update: MenuItem,
+    /// The saved layouts, rebuilt whenever they change.
+    layouts: Submenu,
 }
 
 thread_local! {
@@ -54,12 +63,16 @@ pub fn create(shared: &Shared, engine: &EngineHandle) -> Option<Tray> {
         MenuItem::with_id(ID_QUIT, keyed_text(KEYED[3], &s.key_quit), true, None),
     ];
     let update = MenuItem::with_id(ID_UPDATE, update_text(&crate::update::status()), true, None);
+    let layouts = Submenu::new("Layouts", true);
+    fill_layouts(&layouts, &s);
     let menu = match Menu::with_items(&[
         &keyed[0],
         &keyed[1],
         &keyed[2],
+        &layouts,
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id(ID_SETTINGS, "Settings…", true, None),
+        &MenuItem::with_id(ID_MANUAL, "How to use", true, None),
         &pause,
         &update,
         &PredefinedMenuItem::separator(),
@@ -84,6 +97,7 @@ pub fn create(shared: &Shared, engine: &EngineHandle) -> Option<Tray> {
         ID_FIND => engine.send(Command::OpenSearch),
         ID_TIDY => engine.send(Command::Tidy),
         ID_SETTINGS => shared.emit(UiEvent::OpenSettings),
+        ID_MANUAL => shared.emit(UiEvent::OpenManual),
         ID_PAUSE => toggle_pause(&engine),
         ID_UPDATE => match crate::update::status() {
             crate::update::Status::Ready(_) => {
@@ -95,7 +109,17 @@ pub fn create(shared: &Shared, engine: &EngineHandle) -> Option<Tray> {
             _ => crate::update::check_now(&shared),
         },
         ID_QUIT => quit(&engine),
-        _ => {}
+        ID_SLOT_SAVE => engine.send(Command::SaveSlot(None)),
+        id => {
+            let slot = |prefix: &str| id.strip_prefix(prefix).and_then(|n| n.parse::<u8>().ok());
+            if let Some(n) = slot(ID_SLOT_RESTORE) {
+                engine.send(Command::RestoreSlot(n));
+            } else if let Some(n) = slot(ID_SLOT_SAVE_TO) {
+                engine.send(Command::SaveSlot(Some(n)));
+            } else if let Some(n) = slot(ID_SLOT_DELETE) {
+                engine.send(Command::DeleteSlot(n));
+            }
+        }
     }));
 
     let icon = TrayIconBuilder::new()
@@ -106,7 +130,7 @@ pub fn create(shared: &Shared, engine: &EngineHandle) -> Option<Tray> {
         .build()
         .map_err(|e| log!("tray: couldn't create the icon: {e}"))
         .ok()?;
-    STATE.with(|s| *s.borrow_mut() = Some(State { icon, keyed, pause, paused: false, update }));
+    STATE.with(|s| *s.borrow_mut() = Some(State { icon, keyed, pause, paused: false, update, layouts }));
     Some(Tray)
 }
 
@@ -126,6 +150,7 @@ fn quit(engine: &EngineHandle) {
         std::thread::sleep(QUIT_GRACE);
         log!("engine didn't quit; rescuing windows and exiting");
         crate::engine::wins::rescue_all();
+        crate::takeover::restore_all();
         std::process::exit(0);
     });
     if let Err(e) = spawned {
@@ -152,8 +177,52 @@ pub fn show_keys(s: &crate::settings::Settings) {
             for ((item, label), key) in state.keyed.iter().zip(KEYED).zip(keys) {
                 item.set_text(keyed_text(label, key));
             }
+            fill_layouts(&state.layouts, s);
         }
     });
+}
+
+/// Brings the Layouts submenu in line with the saved slots.
+pub fn show_layouts(s: &crate::settings::Settings) {
+    STATE.with(|st| {
+        let Ok(guard) = st.try_borrow() else { return };
+        if let Some(state) = guard.as_ref() {
+            fill_layouts(&state.layouts, s);
+        }
+    });
+}
+
+/// Save, then each saved slot to restore, then Save to and Delete.
+fn fill_layouts(menu: &Submenu, s: &crate::settings::Settings) {
+    while menu.remove_at(0).is_some() {}
+    let slots = crate::slots::Slots::load();
+    let add = |item: &dyn tray_icon::menu::IsMenuItem| {
+        if let Err(e) = menu.append(item) {
+            log!("tray: couldn't add a layout item: {e}");
+        }
+    };
+    add(&MenuItem::with_id(ID_SLOT_SAVE, keyed_text("Save layout", &s.key_layout_save), true, None));
+    add(&PredefinedMenuItem::separator());
+    if slots.all().is_empty() {
+        add(&MenuItem::new("No saved layouts", false, None));
+    }
+    for slot in slots.all() {
+        let key = crate::hotkey::with_key(&s.key_layout_n, &slot.n.to_string());
+        let text = keyed_text(&format!("{}  {}", slot.n, slot.name), &key);
+        add(&MenuItem::with_id(format!("{ID_SLOT_RESTORE}{}", slot.n), text, true, None));
+    }
+    add(&PredefinedMenuItem::separator());
+    let save_to = Submenu::new("Save to", true);
+    for n in 1..=crate::slots::SLOTS {
+        let name = slots.get(n).map_or("Empty".to_string(), |s| s.name.clone());
+        let _ = save_to.append(&MenuItem::with_id(format!("{ID_SLOT_SAVE_TO}{n}"), format!("{n}  {name}"), true, None));
+    }
+    add(&save_to);
+    let delete = Submenu::new("Delete", !slots.all().is_empty());
+    for slot in slots.all() {
+        let _ = delete.append(&MenuItem::with_id(format!("{ID_SLOT_DELETE}{}", slot.n), format!("{}  {}", slot.n, slot.name), true, None));
+    }
+    add(&delete);
 }
 
 /// Brings the tray's update item in line with the update check.

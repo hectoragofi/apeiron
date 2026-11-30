@@ -11,6 +11,7 @@
 //! labels and so on from the `Snapshot` published by [`Canvas::flush`].
 
 mod camera;
+mod desk;
 mod desktop;
 mod gesture;
 mod input;
@@ -18,9 +19,13 @@ mod ipc;
 mod live;
 mod menu;
 mod peek;
+mod pip;
+mod pip_math;
+mod placing;
 mod reserve;
 mod resize;
 mod search;
+mod slotkeep;
 mod tabdrag;
 mod tabkeep;
 mod tabs;
@@ -33,19 +38,21 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_DELETE, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_DELETE, VK_ESCAPE, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::ticker::{Pacer, Ticker};
 use super::trace::FrameTrace;
-use super::{keys, mouse, snap, wins, HOTKEY_DELETE, HOTKEY_ESC};
+use super::{keys, mouse, snap, wins, HOTKEY_DELETE, HOTKEY_ENTER, HOTKEY_ESC};
 use crate::layout::{Layout, WinKey};
 use crate::settings::Settings;
 use crate::shared::{Command, MenuSnap, Mode, SearchState, Shared, Snapshot, WinInfo};
 
 use camera::Anim;
 use gesture::Gesture;
-use input::{Drag, Marquee, Swipe4};
+use input::{Drag, Marquee, Swipe4, Touch};
 use menu::MenuAction;
 use resize::Resizing;
 use search::Switch;
@@ -95,8 +102,9 @@ const RESIZE_TAIL: Duration = Duration::from_millis(400);
 /// Smallest a window gets by dragging its edges.
 const MIN_W: f64 = 240.0;
 const MIN_H: f64 = 160.0;
-/// A tap: fingers down and up this fast, moving this little (px).
-const TAP_TIME: Duration = Duration::from_millis(250);
+/// A tap: fingers down and up this fast (from the first landing to the
+/// first lift), moving this little (px).
+const TAP_TIME: Duration = Duration::from_millis(300);
 const TAP_SLOP: f64 = 14.0;
 /// While moving, a newly opened window joins the canvas this soon.
 const ADOPT_DELAY_MS: u32 = 60;
@@ -287,9 +295,8 @@ pub struct Canvas {
     /// The open right-click menu: what each item does, and what's shown.
     menu: Option<(Vec<Option<MenuAction>>, MenuSnap)>,
     menu_id: u64,
-    /// Three fingers down: when, where, and how far they've wandered (a
-    /// three-finger tap if they lift quickly having barely moved).
-    tap3: Option<(Instant, (f64, f64), f64)>,
+    /// Fingers that may yet turn out to be a tap.
+    taps: gesture::Taps,
     /// Windows we last placed somewhere the user couldn't reach, mirrored to
     /// disk for the watchdog and the rescue CLI.
     parked: HashSet<isize>,
@@ -351,6 +358,37 @@ pub struct Canvas {
     ipc_flags: (bool, bool),
     /// Times motion has come to rest (published as `Snapshot::settles`).
     ipc_settles: u64,
+    /// The desktop's files, Show Desktop and takeover mode (see `desk`).
+    desk: desk::DeskState,
+    /// Windows in picture in picture.
+    pip: pip::PipState,
+
+    // ---- Move & Resize keys and layout slots --------------------------------
+    /// A Move & Resize key pressed in the overview: the window, the place,
+    /// and when; applied once the canvas lands (see `placing`).
+    place_after: Option<(isize, crate::engine::placement::Place, Instant)>,
+    /// The saved layout slots (`layouts.json`).
+    slots: crate::slots::Slots,
+    /// Windows a slot restore started apps for, waiting to appear.
+    slot_wait: Option<slotkeep::SlotWait>,
+
+    // ---- canvas touchpad model, step-in clicks, pushing aside ---------------
+    /// What the fingers on the pad now are, until every one lifts.
+    touch: Touch,
+    /// The window the overview was opened from, to step back into.
+    entered: Option<HWND>,
+    /// The last click on a window in the overview: (window, when, where),
+    /// so a second one can make it a double-click.
+    last_click: Option<(isize, Instant, (f64, f64))>,
+    /// Windows a drag pushed aside, easing to these canvas spots, and when
+    /// they last took a step.
+    pushes: Vec<(isize, (f64, f64))>,
+    push_step: Option<Instant>,
+    /// Windows already under the dragged ones when the drag began: stacked
+    /// on purpose, so never pushed.
+    push_skip: Vec<isize>,
+    /// Enter is registered (over a window in the overview: step into it).
+    enter_registered: bool,
 }
 
 impl Canvas {
@@ -419,7 +457,7 @@ impl Canvas {
             refresh_since: None,
             menu: None,
             menu_id: 0,
-            tap3: None,
+            taps: gesture::Taps::default(),
             parked: HashSet::new(),
             last_touch: None,
             wheel_burst: None,
@@ -435,6 +473,18 @@ impl Canvas {
             ipc_back: None,
             ipc_flags: (false, false),
             ipc_settles: 0,
+            desk: desk::DeskState::default(),
+            pip: pip::PipState::default(),
+            place_after: None,
+            slots: crate::slots::Slots::load(),
+            slot_wait: None,
+            touch: Touch::default(),
+            entered: None,
+            last_click: None,
+            pushes: Vec::new(),
+            push_step: None,
+            push_skip: Vec::new(),
+            enter_registered: false,
         }
     }
 
@@ -485,6 +535,7 @@ impl Canvas {
                     self.canvas_mode_changed();
                 }
                 self.apply_keys();
+                self.sync_system();
                 self.update_view();
             }
             Command::SetPaused(p) => self.set_paused(p),
@@ -503,6 +554,10 @@ impl Canvas {
             }
             Command::Ipc(call) => self.ipc(call),
             Command::Quit => self.quit(),
+            Command::DeskPress { x, y, additive, clicks } => self.desk_bg_press((x, y), additive, clicks),
+            Command::SaveSlot(n) => self.save_slot(n),
+            Command::RestoreSlot(n) => self.restore_slot(n),
+            Command::DeleteSlot(n) => self.delete_slot(n),
         }
     }
 
@@ -520,11 +575,15 @@ impl Canvas {
         wins::clear_parked();
         // Read the installed apps now, so the first search has them.
         self.refresh_apps();
+        keys::set_saved_slots(self.slots.mask());
         self.load_tabs();
         self.restore_layout();
         self.restore_tabs();
         self.restored = true;
         self.dirty = true;
+        // A run that crashed may have left system settings changed.
+        crate::takeover::restore_all();
+        self.sync_system();
         // Optionally, every start lays the windows out tidily (as Ctrl+Alt+T
         // does), then returns to them. Off by default: it overrides the
         // restored layout and pulls windows off other monitors into rows.
@@ -564,10 +623,14 @@ impl Canvas {
                 self.stop_timer(TIMER_REFRESH);
                 self.refresh_since = None;
                 if self.attached && !self.quitting {
+                    self.prune_pips();
                     if self.shown {
                         self.adopt();
                     } else {
                         self.sync(false);
+                        let arrived = self.arrived.clone();
+                        let claimed = self.claim_relaunched(&arrived, true);
+                        self.arrived.retain(|id| !claimed.contains(id));
                         self.fix_maximized_tabs();
                         self.join_arrivals();
                         self.welcome_back();
@@ -582,6 +645,7 @@ impl Canvas {
             TIMER_HOVER => self.hover_focus(),
             TIMER_SWITCH => self.show_switcher(),
             TIMER_PEEK => self.start_peek(),
+            desk::TIMER_DESK_RENAME => self.desk_rename_timer(),
             _ => {}
         }
     }
@@ -592,6 +656,11 @@ impl Canvas {
     }
 
     // ---- shortcuts -------------------------------------------------------------
+
+    /// Passes an event to the UI thread (e.g. to open a window there).
+    pub fn emit(&self, event: crate::shared::UiEvent) {
+        self.shared.emit(event);
+    }
 
     /// Registers the shortcuts from settings if they changed, and turns the
     /// Alt+Tab switcher on or off.
@@ -605,12 +674,16 @@ impl Canvas {
             (c.alt_tab, c.middle_pan, c.middle_click, c.mouse_back, c.mouse_forward) = (false, false, Nothing, Nothing, Nothing);
             (c.corner_tl, c.corner_tr, c.corner_bl, c.corner_br) = (Nothing, Nothing, Nothing, Nothing);
             (c.key_overview, c.key_find, c.key_tidy) = (String::new(), String::new(), String::new());
+            c.key_pip = String::new();
         }
         keys::set_switcher_enabled(cfg.alt_tab && !self.paused && !self.quitting);
         mouse::configure(&cfg, !self.paused && !self.quitting);
         let bound = [&cfg.key_overview, &cfg.key_find, &cfg.key_tidy, &cfg.key_quit]
             .into_iter()
-            .chain([&cfg.key_next_tab, &cfg.key_prev_tab, &cfg.key_tab_n])
+            .chain([&cfg.key_next_tab, &cfg.key_prev_tab, &cfg.key_tab_n, &cfg.key_pip])
+            .chain([&cfg.key_settings, &cfg.key_manual])
+            .chain(crate::engine::placement::Place::ALL.iter().map(|&p| cfg.key_place(p)))
+            .chain([&cfg.key_layout_save, &cfg.key_layout_n])
             .map(|k| k.as_str())
             .collect::<Vec<_>>()
             .join("\n");
@@ -636,6 +709,24 @@ impl Canvas {
                 unsafe { RegisterHotKey(Some(self.hwnd), HOTKEY_ESC, MOD_NOREPEAT, VK_ESCAPE.0 as u32) }.is_ok();
         }
         self.sync_delete_key();
+    }
+
+    /// Enter steps into the window under the pointer in the overview; it's
+    /// only claimed while there is one, so a search or menu keeps its own.
+    fn sync_enter_key(&mut self) {
+        let want = self.esc_registered && self.overview && self.hovered.is_some() && self.search.is_none() && self.menu.is_none();
+        if want == self.enter_registered {
+            return;
+        }
+        unsafe {
+            if want {
+                self.enter_registered =
+                    RegisterHotKey(Some(self.hwnd), HOTKEY_ENTER, MOD_NOREPEAT, VK_RETURN.0 as u32).is_ok();
+            } else {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ENTER);
+                self.enter_registered = false;
+            }
+        }
     }
 
     /// Delete goes with Esc, except while hovering hands the keyboard to
@@ -665,6 +756,7 @@ impl Canvas {
             self.esc_registered = false;
         }
         self.sync_delete_key();
+        self.sync_enter_key();
     }
 
     fn cursor_on_canvas(&self) -> bool {
@@ -758,6 +850,7 @@ impl Canvas {
     fn publish(&mut self) {
         self.dirty = false;
         self.sync_delete_key();
+        self.sync_enter_key();
         self.arm_launcher();
         self.refresh_tab_spots();
         self.note_tab_changes();
@@ -803,6 +896,8 @@ impl Canvas {
             resize_preview: self.resize_preview(),
             guides,
             generation: 0,
+            pips: self.pip_snaps(),
+            pip_hover: self.pip_hover(),
         });
     }
 

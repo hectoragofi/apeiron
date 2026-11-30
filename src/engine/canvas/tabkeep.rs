@@ -66,7 +66,7 @@ impl Canvas {
     }
 
     /// The live groups as they'd be saved, with their windows.
-    fn saved_groups(&self) -> Vec<(Vec<isize>, SavedTabs)> {
+    pub(super) fn saved_groups(&self) -> Vec<(Vec<isize>, SavedTabs)> {
         let now = unix_now();
         // To the hour, so an unchanged group doesn't rewrite the file.
         let seen = now - now % 3600;

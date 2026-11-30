@@ -70,6 +70,7 @@ pub fn install() {
     std::panic::set_hook(Box::new(|info| {
         log!("panic: {info}");
         wins::rescue_all();
+        crate::takeover::restore_all();
     }));
 }
 
@@ -81,12 +82,15 @@ pub fn rescue_cli() {
     }
     let n = wins::rescue_all();
     log!("rescue: moved {n} windows back on screen");
+    // Desktop icons, the taskbar and touchpad gestures, if a run left them changed.
+    crate::takeover::restore_all();
 }
 
 /// Closing the console kills the process without unwinding; put any parked
 /// windows back first.
 unsafe extern "system" fn on_console_close(_ctrl: u32) -> BOOL {
     wins::rescue_all();
+    crate::takeover::restore_all();
     false.into()
 }
 
@@ -126,6 +130,7 @@ pub fn run_watchdog(pid: u32) {
         }
         let n = wins::rescue_all();
         log!("watchdog: process {pid} exited {at} s ago, rescued {n} windows");
+        crate::takeover::restore_all();
     }
     wins::clear_parked();
 }

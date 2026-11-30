@@ -18,19 +18,25 @@
 
 ---
 
-*Apeiron* is Greek for "the boundless". Your screen becomes a window onto an endless plane. Lay apps out side by side, glide between them with three fingers, zoom out to see everything at once.
+*Apeiron* is Greek for "the boundless". Your screen becomes a window onto an endless plane. Lay apps out side by side, glide between them with two or four fingers, zoom out to see everything at once.
 
 ## Gestures
 
 | | |
 |---|---|
-| **Three-finger drag** | Pan, over any app |
-| **Three-finger pinch** | Zoom around the cursor |
-| **Two-finger scroll / pinch** | Pan / zoom on empty canvas |
-| **Click a window** (zoomed out) | Fly to it |
-| **Drag a window** (zoomed out) | Move it on the canvas; edges snap to neighbours (hold `Alt` to drag freely) |
+| **Two-finger scroll** | Pan, over the desktop and anywhere in the overview (over a window at 1:1 the app scrolls) |
+| **Pinch** | Zoom around the cursor; pinch in over a window to step into it, pinch out over one to see the canvas |
+| **Four-finger drag** | Pan from anywhere, even over a window |
+| **Four-finger tap** | Overview; tap again to step back into the window you came from |
+| **Four-finger spread** (thumb and three fingers apart) | Show Desktop |
+| **Click a window** (zoomed out) | Step into it where it is |
+| **Double-click a window** (zoomed out) | Bring it to the middle, then step in |
+| **Enter** (zoomed out, over a window) | Step into it |
+| **Drag a window** (zoomed out) | Move it on the canvas; edges snap to neighbours and settle on the dot grid (hold `Alt` to drag freely). Turn on **Settings › Smart camera › Windows push each other** to have it shove the others aside |
 | **Hover a window** (zoomed out) | Type into it without leaving the overview |
 | **Esc** (zoomed out) | Back to where you started |
+
+The older three-finger scheme (three fingers pan and pinch from anywhere, four-finger swipes do what you set) is still there: **Settings › Touchpad › Style › Classic**.
 
 ## Mouse
 
@@ -49,18 +55,31 @@ Middle click, the back/forward side buttons and the four screen corners can each
 | | |
 |---|---|
 | `Ctrl` `Alt` `Z` | Overview: fit everything, or zoom back in |
-| `Ctrl` `Alt` `F` | Find a window |
-| `Ctrl` `Alt` `T` | Tidy up |
+| `Ctrl` `Alt` `S` | Find a window |
+| `Ctrl` `Alt` `R` | Tidy up |
+| `Ctrl` `Alt` `←` `→` `↑` `↓` | Move & Resize the window in front: halves (press again for two thirds, then one third) |
+| `Ctrl` `Alt` `U` `I` `J` `K` | Quarters: top left, top right, bottom left, bottom right |
+| `Ctrl` `Alt` `D` `F` `G` / `E` `T` | Thirds: left, centre, right / two thirds: left, right |
+| `Ctrl` `Alt` `Enter` / `C` | Fill the screen / centre it |
+| `Ctrl` `Alt` `Shift` `S` | Save the layout into the next free slot (in the overview over empty canvas: `Ctrl` `S`) |
+| `Ctrl` `Alt` `Shift` `1`–`9` | Bring back layout 1 to 9 (in the overview over empty canvas: `1`–`9`) |
+| `Ctrl` `Alt` `PageDown` / `PageUp` | Next / previous tab; `Ctrl` `Alt` `1`–`9` picks tab N |
+| `Ctrl` `Alt` `,` | Settings |
+| `Ctrl` `Alt` `/` | How to use: every gesture and key, acted out |
+| `Ctrl` `Alt` `P` | Picture in Picture: the window in front shrinks into a live tile in a corner |
 | `Ctrl` `Alt` `Q` | Quit |
 
 ## Features
 
 - **Live everything.** Motion runs on GPU-composited DWM thumbnails, so apps keep rendering while you fly.
-- **Wallpaper as the world.** Your wallpaper tiles endlessly and drifts behind windows with parallax. Or switch to a calm dot grid.
+- **Wallpaper as the world.** Your wallpaper (or any picture) tiles endlessly and drifts behind windows with parallax. Or pick a colour, a gradient or a calm dot grid. Zooming out softly blurs and dims it so the windows stand out (**Settings › Background**).
 - **Minimap.** A live map in the corner. Click or drag it to travel.
 - **Smart camera.** Flicks stop on the next window, landing frames the window you land on, pinches snap to fit a window or group, and zoomed-out pans settle on groups. Each one can be turned off in Settings.
 - **Remembers your layout** between sessions. Or tidy everything into rows on every start (**Settings › Canvas › Tidy up on launch**).
 - **Search, labels and tidy** for when the canvas gets crowded.
+- **Your desktop on the canvas.** The files on your desktop lie on the canvas where the screen first was, and pan and zoom with everything else. Double-click opens, drag moves, `F2` or a slow second click renames, `Delete` sends to the Recycle Bin, right-click gives the usual Explorer menu, and dragging a file onto an app hands it over. **Show Desktop** (pick it for a gesture, mouse button or corner) flies there and, again, back. Turn it off in **Settings › General › Desktop**.
+- **Takeover mode** (off by default, **Settings › General › Desktop**): the taskbar auto-hides, `Win` `Tab` opens the overview, `Win` `D` is Show Desktop, and Windows' own three- and four-finger touchpad gestures are switched to Nothing so Apeiron gets them. The original settings are kept in `%APPDATA%\Apeiron\takeover.json` and put back when Apeiron quits, is paused, or crashes (the watchdog, the next start or `apeiron rescue` does it).
+- **Picture in Picture.** Any window (right-click it in the overview, or `Ctrl` `Alt` `P`) flies into a corner as a small live tile that stays above everything. Drag it to another corner, push it past a side edge to tuck it away, scroll on it to resize, click it to fly back.
 - **Tray icon, settings and autostart.**
 
 ## Install
@@ -76,13 +95,12 @@ cargo build --release
 target\release\apeiron.exe
 ```
 
-Then turn off Windows' own three-finger gestures:
-**Settings › Bluetooth & devices › Touchpad › Three-finger gestures › Nothing**.
-Four-finger gestures stay with Windows, so desktop switching still works.
+Then hand the four-finger gestures to Apeiron:
+**Settings › Bluetooth & devices › Touchpad › Four-finger gestures › Nothing** (and the same for three-finger gestures if you keep **Three fingers anywhere** on, or use the Classic scheme).
 
 ## Safe by design
 
-Apeiron only moves windows. It never changes your system. Anything parked off-screen comes back when you quit, when the app crashes, or when it's killed (a small watchdog process handles that). If all else fails:
+Apeiron only moves windows. The only system settings it touches are the ones above (desktop icons, and in takeover mode the taskbar and touchpad gestures), and it writes down the originals before it does. Anything parked off-screen comes back when you quit, when the app crashes, or when it's killed (a small watchdog process handles that). If all else fails:
 
 ```sh
 apeiron rescue

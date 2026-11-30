@@ -169,6 +169,30 @@ pub struct Snapshot {
     pub resize_preview: Option<(f64, f64, f64, f64)>,
     /// Bumped on every publish.
     pub generation: u64,
+    // ---- picture in picture ----
+    /// Windows shrunk into live tiles in a screen corner (not on the canvas).
+    pub pips: Vec<PipSnap>,
+    /// The tile under the mouse and the part of it (`PIP_*`), while its
+    /// title and buttons show.
+    pub pip_hover: Option<(isize, u8)>,
+}
+
+/// The body of a picture-in-picture tile, and its two buttons.
+pub const PIP_BODY: u8 = 0;
+pub const PIP_BACK: u8 = 1;
+pub const PIP_CLOSE: u8 = 2;
+
+/// A window in picture in picture.
+#[derive(Clone, Debug)]
+pub struct PipSnap {
+    /// Its spot on the canvas (`x`, `y`, `w`, `h` are the visible frame
+    /// there), where it goes back to.
+    pub info: WinInfo,
+    /// The tile on screen, physical pixels `(x, y, w, h)`.
+    pub tile: (f64, f64, f64, f64),
+    /// At rest in its corner (not moving, dragged or tucked away).
+    pub resting: bool,
+    pub tucked: bool,
 }
 
 pub const EDGE_L: u8 = 1;
@@ -253,6 +277,14 @@ pub enum Command {
     /// A request from an IPC client (see `crate::ipc`).
     Ipc(crate::ipc::IpcCall),
     Quit,
+    /// Left button down on the desktop (the background window), screen
+    /// pixels: a desktop file, or empty canvas (`clicks` counts a double click).
+    DeskPress { x: f64, y: f64, additive: bool, clicks: usize },
+    /// Saves the layout into slot 1 to 9, or with None the next free one.
+    SaveSlot(Option<u8>),
+    /// Puts the layout saved in this slot back.
+    RestoreSlot(u8),
+    DeleteSlot(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +299,10 @@ pub enum UiEvent {
     /// A tab group's shown window moved: its tab bar follows at once.
     TabsMoved,
     Quit,
+    /// The settings window, on its How to use page.
+    OpenManual,
+    /// A layout slot was saved or deleted: the tray and settings list them.
+    LayoutsChanged,
 }
 
 /// A queued `Redraw` that no frame has picked up after this long is sent

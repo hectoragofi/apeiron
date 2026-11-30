@@ -8,6 +8,8 @@ use std::sync::Once;
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::placement::Place;
+
 /// Anything added here must keep a serde default so old files still load.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -109,6 +111,76 @@ pub struct Settings {
     pub corner_tr: GestureAction,
     pub corner_bl: GestureAction,
     pub corner_br: GestureAction,
+
+    // ---- desktop files, Show Desktop and takeover mode ----
+    /// The desktop's files are drawn on the canvas floor (in the "desktop"
+    /// region) instead of by Explorer, whose own desktop icons hide.
+    pub desktop_on_canvas: bool,
+    /// Apeiron takes over from Windows: the taskbar auto-hides, Win+Tab is
+    /// the overview, Win+D is Show Desktop, and Windows' own three- and
+    /// four-finger touchpad gestures are off so Apeiron gets them. All put
+    /// back on quit or pause.
+    pub takeover: bool,
+    // ---- Backgrounds and the How to use page --------------------------------
+    /// The colour behind the windows when the background is a solid colour,
+    /// 0xRRGGBB.
+    pub bg_color: u32,
+    /// The gradient's two colours (0xRRGGBB), and its angle in degrees the
+    /// CSS way: 0 runs from the bottom up to the top, 90 from left to right.
+    pub bg_gradient_from: u32,
+    pub bg_gradient_to: u32,
+    pub bg_gradient_angle: u32,
+    /// The picture file shown when the background is a picture of your own.
+    pub bg_image: String,
+    /// How blurred and how dimmed the background gets as you zoom out, 0 to
+    /// 1 (none at 1:1, all of it far out).
+    pub bg_blur: f64,
+    pub bg_dim: f64,
+    /// Opens the settings window, and its How to use page.
+    pub key_settings: String,
+    pub key_manual: String,
+    // ---- picture in picture ----
+    /// Shrinks the window in front into a live tile in a screen corner (or
+    /// brings the newest tile back when there's none).
+    pub key_pip: String,
+    // ---- Move & Resize keys and layout slots --------------------------------
+    /// Move & Resize: puts the window in front in a part of its screen (see
+    /// `engine::placement::Place`; `key_place` reads them by place).
+    pub key_place_left: String,
+    pub key_place_right: String,
+    pub key_place_top: String,
+    pub key_place_bottom: String,
+    pub key_place_top_left: String,
+    pub key_place_top_right: String,
+    pub key_place_bottom_left: String,
+    pub key_place_bottom_right: String,
+    pub key_place_first_third: String,
+    pub key_place_centre_third: String,
+    pub key_place_last_third: String,
+    pub key_place_first_two_thirds: String,
+    pub key_place_last_two_thirds: String,
+    pub key_place_full: String,
+    pub key_place_centre: String,
+    /// Saves the whole layout into the next free slot.
+    pub key_layout_save: String,
+    /// Its modifiers with 1 to 9 restore that slot; stored with the key 1.
+    pub key_layout_n: String,
+    /// Which default shortcuts the file was written with; older files get
+    /// the ones that moved (tab switching, find, tidy) brought up to date
+    /// once (see `migrate_keys`). Missing in a file means 0.
+    #[serde(default)]
+    pub keys_version: u32,
+    // ---- canvas touchpad model (gestures v2) ----------------------------------
+    /// Which touchpad scheme drives the canvas: two-finger pan and pinch with
+    /// four-finger drag, tap and spread, or the older three-finger one.
+    pub gesture_style: GestureStyle,
+    /// While a window is dragged on the canvas, the windows it runs into
+    /// slide out of its way.
+    pub push_aside: bool,
+    /// False only in files written before the canvas touchpad model; those
+    /// are brought over once on load (see `migrate_gestures`).
+    #[serde(default)]
+    pub gestures_v2: bool,
 }
 
 /// What a custom gesture does.
@@ -155,7 +227,7 @@ impl GestureAction {
             GestureAction::NextDesktop => "Next desktop",
             GestureAction::PrevDesktop => "Previous desktop",
             GestureAction::TaskView => "Task View",
-            GestureAction::ShowDesktop => "Show desktop",
+            GestureAction::ShowDesktop => "Show Desktop",
         }
     }
 }
@@ -185,7 +257,9 @@ impl Default for Settings {
             three_tap: GestureAction::Nothing,
             hover_focus: true,
             peek: true,
-            live_windows: true,
+            // Off: in the overview a click steps into a window, which a live
+            // window would take for itself.
+            live_windows: false,
             canvas: true,
             tabs_by_title_bar: true,
             search_apps: true,
@@ -200,11 +274,12 @@ impl Default for Settings {
             window_snap: true,
             auto_update: true,
             key_overview: "Ctrl+Alt+Z".into(),
-            key_find: "Ctrl+Alt+F".into(),
-            key_tidy: "Ctrl+Alt+T".into(),
+            // F and T are Move & Resize thirds.
+            key_find: "Ctrl+Alt+S".into(),
+            key_tidy: "Ctrl+Alt+R".into(),
             key_quit: "Ctrl+Alt+Q".into(),
-            key_next_tab: "Ctrl+Alt+Right".into(),
-            key_prev_tab: "Ctrl+Alt+Left".into(),
+            key_next_tab: "Ctrl+Alt+PageDown".into(),
+            key_prev_tab: "Ctrl+Alt+PageUp".into(),
             key_tab_n: "Ctrl+Alt+1".into(),
             alt_tab: true,
             middle_pan: true,
@@ -216,7 +291,133 @@ impl Default for Settings {
             corner_tr: GestureAction::Nothing,
             corner_bl: GestureAction::Nothing,
             corner_br: GestureAction::Nothing,
+            // ---- desktop files, Show Desktop and takeover mode ----
+            desktop_on_canvas: true,
+            takeover: false,
+            // ---- Backgrounds and the How to use page ----
+            bg_color: 0x1d2230,
+            bg_gradient_from: 0x2d3f66,
+            bg_gradient_to: 0x0f1115,
+            bg_gradient_angle: 135,
+            bg_image: String::new(),
+            bg_blur: 0.5,
+            bg_dim: 0.3,
+            key_settings: "Ctrl+Alt+,".into(),
+            key_manual: "Ctrl+Alt+/".into(),
+            // ---- picture in picture ----
+            key_pip: "Ctrl+Alt+P".into(),
+
+            // ---- Move & Resize keys and layout slots ----------------------------
+            key_place_left: Place::Left.default_key().into(),
+            key_place_right: Place::Right.default_key().into(),
+            key_place_top: Place::Top.default_key().into(),
+            key_place_bottom: Place::Bottom.default_key().into(),
+            key_place_top_left: Place::TopLeft.default_key().into(),
+            key_place_top_right: Place::TopRight.default_key().into(),
+            key_place_bottom_left: Place::BottomLeft.default_key().into(),
+            key_place_bottom_right: Place::BottomRight.default_key().into(),
+            key_place_first_third: Place::FirstThird.default_key().into(),
+            key_place_centre_third: Place::CentreThird.default_key().into(),
+            key_place_last_third: Place::LastThird.default_key().into(),
+            key_place_first_two_thirds: Place::FirstTwoThirds.default_key().into(),
+            key_place_last_two_thirds: Place::LastTwoThirds.default_key().into(),
+            key_place_full: Place::Full.default_key().into(),
+            key_place_centre: Place::Centre.default_key().into(),
+            key_layout_save: "Ctrl+Alt+Shift+S".into(),
+            key_layout_n: "Ctrl+Alt+Shift+1".into(),
+            keys_version: KEYS_VERSION,
+            gesture_style: GestureStyle::Canvas,
+            push_aside: false,
+            gestures_v2: true,
         }
+    }
+}
+
+/// The current default shortcuts' version (see `Settings::keys_version`).
+pub const KEYS_VERSION: u32 = 1;
+
+impl Settings {
+    /// The shortcut for a Move & Resize place.
+    pub fn key_place(&self, p: Place) -> &String {
+        match p {
+            Place::Left => &self.key_place_left,
+            Place::Right => &self.key_place_right,
+            Place::Top => &self.key_place_top,
+            Place::Bottom => &self.key_place_bottom,
+            Place::TopLeft => &self.key_place_top_left,
+            Place::TopRight => &self.key_place_top_right,
+            Place::BottomLeft => &self.key_place_bottom_left,
+            Place::BottomRight => &self.key_place_bottom_right,
+            Place::FirstThird => &self.key_place_first_third,
+            Place::CentreThird => &self.key_place_centre_third,
+            Place::LastThird => &self.key_place_last_third,
+            Place::FirstTwoThirds => &self.key_place_first_two_thirds,
+            Place::LastTwoThirds => &self.key_place_last_two_thirds,
+            Place::Full => &self.key_place_full,
+            Place::Centre => &self.key_place_centre,
+        }
+    }
+
+    pub fn key_place_mut(&mut self, p: Place) -> &mut String {
+        match p {
+            Place::Left => &mut self.key_place_left,
+            Place::Right => &mut self.key_place_right,
+            Place::Top => &mut self.key_place_top,
+            Place::Bottom => &mut self.key_place_bottom,
+            Place::TopLeft => &mut self.key_place_top_left,
+            Place::TopRight => &mut self.key_place_top_right,
+            Place::BottomLeft => &mut self.key_place_bottom_left,
+            Place::BottomRight => &mut self.key_place_bottom_right,
+            Place::FirstThird => &mut self.key_place_first_third,
+            Place::CentreThird => &mut self.key_place_centre_third,
+            Place::LastThird => &mut self.key_place_last_third,
+            Place::FirstTwoThirds => &mut self.key_place_first_two_thirds,
+            Place::LastTwoThirds => &mut self.key_place_last_two_thirds,
+            Place::Full => &mut self.key_place_full,
+            Place::Centre => &mut self.key_place_centre,
+        }
+    }
+
+    /// A file written before the Move & Resize keys: shortcuts still on
+    /// their old defaults move to the new ones (Ctrl+Alt+Left/Right now
+    /// place windows, F and T are thirds), and a place whose key the user
+    /// gave to something else is left unbound rather than fighting it.
+    fn migrate_keys(mut self) -> Settings {
+        if self.keys_version >= KEYS_VERSION {
+            return self;
+        }
+        let d = Settings::default();
+        let moved = [
+            (&mut self.key_next_tab, "Ctrl+Alt+Right", &d.key_next_tab),
+            (&mut self.key_prev_tab, "Ctrl+Alt+Left", &d.key_prev_tab),
+            (&mut self.key_find, "Ctrl+Alt+F", &d.key_find),
+            (&mut self.key_tidy, "Ctrl+Alt+T", &d.key_tidy),
+        ];
+        for (field, old, new) in moved {
+            if crate::hotkey::normalized(field) == old {
+                *field = new.clone();
+            }
+        }
+        let mut taken: Vec<String> = [
+            &self.key_overview,
+            &self.key_find,
+            &self.key_tidy,
+            &self.key_quit,
+            &self.key_next_tab,
+            &self.key_prev_tab,
+        ]
+        .iter()
+        .map(|k| crate::hotkey::normalized(k))
+        .collect();
+        taken.extend((1..=9).map(|n| crate::hotkey::with_key(&self.key_tab_n, &n.to_string())));
+        for p in Place::ALL {
+            let k = self.key_place_mut(p);
+            if taken.contains(k) {
+                k.clear();
+            }
+        }
+        self.keys_version = KEYS_VERSION;
+        self
     }
 }
 
@@ -229,6 +430,34 @@ pub enum Background {
     #[default]
     Wallpaper,
     DotGrid,
+    /// One colour (`bg_color`).
+    Solid,
+    /// Two colours blending at an angle (`bg_gradient_*`).
+    Gradient,
+    /// A picture file of your own (`bg_image`), shown like the wallpaper.
+    /// Falls back to the dot grid when it can't be read.
+    Image,
+}
+
+impl Background {
+    /// Painted from a picture: these drift with parallax and blur.
+    pub fn is_picture(self) -> bool {
+        matches!(self, Background::Wallpaper | Background::Image)
+    }
+}
+
+/// Which touchpad scheme drives the canvas.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureStyle {
+    /// Two fingers scroll and pinch the canvas (over a window at 1:1 they
+    /// stay the app's, except a pinch out); four fingers drag it from
+    /// anywhere, a four-finger tap is the overview, a spread Show Desktop.
+    #[default]
+    Canvas,
+    /// Three fingers pan and pinch from anywhere, two only over the canvas;
+    /// four-finger swipes and taps do what they're set to.
+    Classic,
 }
 
 /// The range a numeric setting may take and how far one stepper click moves it.
@@ -244,6 +473,8 @@ pub const PINCH_SPEED: Limits = Limits { min: 0.25, max: 3.0, step: 0.25 };
 pub const FLICK: Limits = Limits { min: 0.0, max: 1.0, step: 0.05 };
 pub const GAP: Limits = Limits { min: 0.0, max: 200.0, step: 10.0 };
 pub const PARALLAX: Limits = Limits { min: 0.0, max: 1.0, step: 0.05 };
+pub const BG_BLUR: Limits = Limits { min: 0.0, max: 1.0, step: 0.1 };
+pub const BG_DIM: Limits = Limits { min: 0.0, max: 0.8, step: 0.1 };
 
 impl Limits {
     pub fn clamp(&self, v: f64, default: f64) -> f64 {
@@ -320,7 +551,22 @@ impl Settings {
     /// Unreadable files fall back to the defaults; out-of-range values are
     /// pulled back into range.
     pub fn from_json(s: &str) -> Settings {
-        serde_json::from_str::<Settings>(s).map(Settings::sanitized).unwrap_or_default()
+        // Both one-time migrations run, each guarded by its own marker; they
+        // touch different fields (gestures: style and live windows; keys:
+        // shortcuts), so neither undoes the other.
+        serde_json::from_str::<Settings>(s)
+            .map(|s| s.migrate_gestures().migrate_keys().sanitized())
+            .unwrap_or_default()
+    }
+
+    /// Settings from before the canvas touchpad model: a click in the
+    /// overview now steps into the window, so live windows (which would take
+    /// that click) go off; the style is the new default, Canvas.
+    fn migrate_gestures(self) -> Settings {
+        if self.gestures_v2 {
+            return self;
+        }
+        Settings { gestures_v2: true, gesture_style: GestureStyle::Canvas, live_windows: false, ..self }
     }
 
     pub fn to_json(&self) -> String {
@@ -342,6 +588,33 @@ impl Settings {
             key_next_tab: crate::hotkey::normalized(&self.key_next_tab),
             key_prev_tab: crate::hotkey::normalized(&self.key_prev_tab),
             key_tab_n: crate::hotkey::with_key(&self.key_tab_n, "1"),
+            // ---- Backgrounds and the How to use page ----
+            bg_color: self.bg_color & 0xffffff,
+            bg_gradient_from: self.bg_gradient_from & 0xffffff,
+            bg_gradient_to: self.bg_gradient_to & 0xffffff,
+            bg_gradient_angle: self.bg_gradient_angle % 360,
+            bg_blur: BG_BLUR.clamp(self.bg_blur, d.bg_blur),
+            bg_dim: BG_DIM.clamp(self.bg_dim, d.bg_dim),
+            key_settings: crate::hotkey::normalized(&self.key_settings),
+            key_manual: crate::hotkey::normalized(&self.key_manual),
+            key_pip: crate::hotkey::normalized(&self.key_pip),
+            key_place_left: crate::hotkey::normalized(&self.key_place_left),
+            key_place_right: crate::hotkey::normalized(&self.key_place_right),
+            key_place_top: crate::hotkey::normalized(&self.key_place_top),
+            key_place_bottom: crate::hotkey::normalized(&self.key_place_bottom),
+            key_place_top_left: crate::hotkey::normalized(&self.key_place_top_left),
+            key_place_top_right: crate::hotkey::normalized(&self.key_place_top_right),
+            key_place_bottom_left: crate::hotkey::normalized(&self.key_place_bottom_left),
+            key_place_bottom_right: crate::hotkey::normalized(&self.key_place_bottom_right),
+            key_place_first_third: crate::hotkey::normalized(&self.key_place_first_third),
+            key_place_centre_third: crate::hotkey::normalized(&self.key_place_centre_third),
+            key_place_last_third: crate::hotkey::normalized(&self.key_place_last_third),
+            key_place_first_two_thirds: crate::hotkey::normalized(&self.key_place_first_two_thirds),
+            key_place_last_two_thirds: crate::hotkey::normalized(&self.key_place_last_two_thirds),
+            key_place_full: crate::hotkey::normalized(&self.key_place_full),
+            key_place_centre: crate::hotkey::normalized(&self.key_place_centre),
+            key_layout_save: crate::hotkey::normalized(&self.key_layout_save),
+            key_layout_n: crate::hotkey::with_key(&self.key_layout_n, "1"),
             ..self
         }
     }
@@ -406,6 +679,26 @@ mod tests {
             corner_tr: GestureAction::Nothing,
             corner_bl: GestureAction::TaskView,
             corner_br: GestureAction::ShowDesktop,
+            gesture_style: GestureStyle::Classic,
+            push_aside: true,
+            gestures_v2: true,
+            desktop_on_canvas: false,
+            takeover: true,
+            // ---- Backgrounds and the How to use page ----
+            bg_color: 0x123456,
+            bg_gradient_from: 0x111111,
+            bg_gradient_to: 0x222222,
+            bg_gradient_angle: 90,
+            bg_image: r"C:\pictures\sea.jpg".into(),
+            bg_blur: 0.7,
+            bg_dim: 0.4,
+            key_settings: String::new(),
+            key_manual: "Ctrl+Alt+/".into(),
+            key_pip: "Ctrl+Alt+F9".into(),
+            key_place_left: "Shift+Win+Left".into(),
+            key_place_centre: String::new(),
+            key_layout_n: "Shift+Win+1".into(),
+            ..Settings::default()
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&Settings::default().to_json()), Settings::default());
@@ -425,10 +718,98 @@ mod tests {
     }
 
     #[test]
+    fn old_default_keys_move_once() {
+        // Written before the Move & Resize keys, with the old defaults and
+        // one place's key already given to the overview.
+        let old = r#"{ "key_next_tab": "Ctrl+Alt+Right", "key_prev_tab": "Ctrl+Alt+Left", "key_find": "Ctrl+Alt+F",
+            "key_tidy": "Ctrl+Alt+T", "key_overview": "Ctrl+Alt+C" }"#;
+        let s = Settings::from_json(old);
+        let d = Settings::default();
+        assert_eq!((s.key_next_tab.as_str(), s.key_prev_tab.as_str()), ("Ctrl+Alt+PageDown", "Ctrl+Alt+PageUp"));
+        assert_eq!((&s.key_find, &s.key_tidy), (&d.key_find, &d.key_tidy));
+        assert_eq!(s.key_place_centre, "");
+        assert_eq!(s.key_place_left, "Ctrl+Alt+Left");
+        assert_eq!(s.keys_version, KEYS_VERSION);
+        // Chosen again later, they stay.
+        let mut again = s.clone();
+        again.key_next_tab = "Ctrl+Alt+Right".into();
+        assert_eq!(Settings::from_json(&again.to_json()).key_next_tab, "Ctrl+Alt+Right");
+        // Custom keys from back then are left alone.
+        let s = Settings::from_json(r#"{ "key_next_tab": "Win+Shift+N" }"#);
+        assert_eq!(s.key_next_tab, "Shift+Win+N");
+    }
+
+    #[test]
+    fn default_keys_never_clash() {
+        let s = Settings::default();
+        let mut keys: Vec<String> = Place::ALL.iter().map(|&p| s.key_place(p).clone()).collect();
+        keys.extend([&s.key_overview, &s.key_find, &s.key_tidy, &s.key_quit, &s.key_next_tab, &s.key_prev_tab, &s.key_layout_save].into_iter().cloned());
+        keys.extend([&s.key_pip, &s.key_settings, &s.key_manual].into_iter().cloned());
+        keys.extend((1..=9).map(|n| crate::hotkey::with_key(&s.key_tab_n, &n.to_string())));
+        keys.extend((1..=9).map(|n| crate::hotkey::with_key(&s.key_layout_n, &n.to_string())));
+        let n = keys.len();
+        assert!(keys.iter().all(|k| crate::hotkey::parse(k).is_some()), "{keys:?}");
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+    }
+
+    #[test]
+    fn a_v0_6_0_file_takes_both_migrations() {
+        // What v0.6.0 wrote with its defaults: none of this wave's settings,
+        // live windows on, the old tab, find and tidy keys.
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.retain(|k, _| {
+            !(k.starts_with("key_place_")
+                || k.starts_with("key_layout_")
+                || k.starts_with("bg_")
+                || ["gestures_v2", "keys_version", "gesture_style", "push_aside", "key_pip", "key_settings", "key_manual"]
+                    .contains(&k.as_str())
+                || ["desktop_on_canvas", "takeover"].contains(&k.as_str()))
+        });
+        for (k, val) in [
+            ("live_windows", "true"),
+            ("key_find", "\"Ctrl+Alt+F\""),
+            ("key_tidy", "\"Ctrl+Alt+T\""),
+            ("key_next_tab", "\"Ctrl+Alt+Right\""),
+            ("key_prev_tab", "\"Ctrl+Alt+Left\""),
+        ] {
+            o.insert(k.into(), serde_json::from_str(val).unwrap());
+        }
+        let s = Settings::from_json(&v.to_string());
+        let d = Settings::default();
+        // Gestures: the canvas model, live windows off.
+        assert_eq!((s.gesture_style, s.live_windows, s.gestures_v2), (GestureStyle::Canvas, false, true));
+        // Keys: moved, and every Move & Resize key bound (nothing clashes).
+        assert_eq!((&s.key_find, &s.key_tidy, &s.key_next_tab, &s.key_prev_tab), (&d.key_find, &d.key_tidy, &d.key_next_tab, &d.key_prev_tab));
+        assert!(Place::ALL.iter().all(|&p| s.key_place(p) == d.key_place(p)));
+        assert_eq!(s.keys_version, KEYS_VERSION);
+        // The rest of this wave comes in at its defaults.
+        assert_eq!((s.key_pip.as_str(), s.desktop_on_canvas, s.takeover, s.push_aside), ("Ctrl+Alt+P", true, false, false));
+        assert_eq!(s, d);
+        // Saved and read again, nothing runs twice: choices made since stick.
+        let chosen = Settings { live_windows: true, key_next_tab: "Ctrl+Alt+Right".into(), key_place_right: String::new(), ..s };
+        assert_eq!(Settings::from_json(&chosen.to_json()), chosen);
+    }
+
+    #[test]
+    fn old_files_move_to_the_canvas_model_once() {
+        let old = Settings::from_json(r#"{ "live_windows": true, "three_finger": true }"#);
+        assert_eq!((old.gesture_style, old.live_windows, old.gestures_v2), (GestureStyle::Canvas, false, true));
+        assert!(old.three_finger);
+        // Once migrated, choices stick.
+        let now = Settings::from_json(r#"{ "gestures_v2": true, "live_windows": true, "gesture_style": "classic" }"#);
+        assert_eq!((now.gesture_style, now.live_windows), (GestureStyle::Classic, true));
+    }
+
+    #[test]
     fn background_is_stored_by_name() {
         assert!(Settings::default().to_json().contains(r#""background": "wallpaper""#));
         let s = Settings::from_json(r#"{ "background": "dot_grid" }"#);
         assert_eq!(s.background, Background::DotGrid);
+        let s = Settings::from_json(r#"{ "background": "gradient", "bg_blur": 7, "bg_dim": -1, "bg_gradient_angle": 450 }"#);
+        assert_eq!((s.background, s.bg_blur, s.bg_dim, s.bg_gradient_angle), (Background::Gradient, BG_BLUR.max, BG_DIM.min, 90));
     }
 
     #[test]

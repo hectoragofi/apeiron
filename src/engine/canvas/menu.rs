@@ -2,7 +2,7 @@
 //! and shortcuts): close, minimize, fill, gather.
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_D, VK_LWIN, VK_TAB};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::engine::{tidy, wins};
@@ -45,6 +45,8 @@ pub(super) enum MenuAction {
     Back,
     Pause,
     Settings,
+    /// Into a small live tile in a screen corner.
+    Pip(isize),
 }
 
 /// The items of a menu and, alongside, what each does (None for dividers).
@@ -90,6 +92,10 @@ impl Canvas {
     /// the rest of the selection, if it's part of it), or with the canvas.
     pub(super) fn context_menu(&mut self, p: (f64, f64)) {
         self.drag = None;
+        // A desktop file under the pointer (and no window over it): the shell's menu.
+        if (!self.shown || self.hit(p).is_none()) && self.desk_context(p) {
+            return;
+        }
         let target = if self.shown { self.hit(p).map(|i| self.wins[i].id()) } else { None };
         if let Some(id) = target {
             if !self.selected.contains(&id) {
@@ -112,6 +118,9 @@ impl Canvas {
                 m.item("Fill the screen", "", MenuAction::Fill(id, false));
                 m.item("Half the screen", "", MenuAction::Fill(id, true));
                 m.check("Always on top", on_top, MenuAction::OnTop(id, !on_top));
+                if self.can_pip(id) {
+                    m.item("Picture in Picture", &cfg.key_pip, MenuAction::Pip(id));
+                }
                 if stuck {
                     m.item("Unstick", "", MenuAction::Unstick(vec![id]));
                 }
@@ -268,6 +277,7 @@ impl Canvas {
             MenuAction::Back => self.leave_overview(),
             MenuAction::Pause => self.set_paused(!self.paused),
             MenuAction::Settings => self.shared.emit(UiEvent::OpenSettings),
+            MenuAction::Pip(id) => self.picture_in_picture(id),
         }
         self.dirty = true;
     }
@@ -302,7 +312,7 @@ impl Canvas {
             GestureAction::NextDesktop => wins::switch_desktop(true),
             GestureAction::PrevDesktop => wins::switch_desktop(false),
             GestureAction::TaskView => wins::send_keys(&[VK_LWIN], VK_TAB),
-            GestureAction::ShowDesktop => wins::send_keys(&[VK_LWIN], VK_D),
+            GestureAction::ShowDesktop => self.show_desktop(),
         }
         self.update_view();
     }

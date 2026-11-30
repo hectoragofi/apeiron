@@ -30,6 +30,9 @@ pub(super) struct Anim {
     /// Frames to wait before the clock starts: the overlay has only just
     /// been shown and its first frame isn't on screen yet.
     warmup: u8,
+    /// The commit waits until then (a step-in click: a second click on the
+    /// way in is a double-click, never the app's).
+    pub(super) not_before: Option<Instant>,
 }
 
 impl Canvas {
@@ -190,13 +193,116 @@ impl Canvas {
         }
     }
 
-    /// Zoom back to 1:1 where the overlay first came up.
+    /// Zoom back to 1:1 where the overlay first came up, into the window
+    /// it came up over.
     pub(super) fn leave_overview(&mut self) {
         if !self.shown {
             return;
         }
         let (x, y) = self.origin;
-        self.animate_to(x, y, 1.0, true, None);
+        let back = self.entered.filter(|h| self.index(h.0 as isize).is_some());
+        self.animate_to(x, y, 1.0, true, back);
+    }
+
+    /// A click on window `i` in the overview, at `p`: step into it where it
+    /// is. Clicked again on its way in (a double-click), it's brought to
+    /// the middle instead.
+    pub(super) fn click_window(&mut self, i: usize, p: (f64, f64)) {
+        let (id, now) = (self.wins[i].id(), Instant::now());
+        let (time, reach) = double_click();
+        let double = self.last_click.is_some_and(|(w, t, q)| {
+            w == id && now - t <= time && (p.0 - q.0).abs() <= reach.0 && (p.1 - q.1).abs() <= reach.1
+        });
+        if double {
+            self.last_click = None;
+            self.focus(i);
+            return;
+        }
+        self.last_click = Some((id, now, p));
+        self.step_in(i, p);
+        if let Some(a) = self.anim.as_mut().filter(|a| a.commit) {
+            a.not_before = Some(now + time);
+        }
+    }
+
+    /// Enter in the overview: step into the window under the pointer.
+    pub fn enter_key(&mut self) {
+        let Some(i) = self.hovered.and_then(|id| self.index(id)) else { return };
+        if self.overview && self.shown && self.search.is_none() {
+            self.step_in(i, cursor());
+        }
+    }
+
+    /// Glide to 1:1 into window `i` where it is: the spot under `p` stays
+    /// put, as far as the whole window still fits on screen, and the window
+    /// gets the keyboard. Nothing is recentred.
+    pub(super) fn step_in(&mut self, i: usize, p: (f64, f64)) {
+        let w = &self.wins[i];
+        if w.maximized {
+            // A maximized window lands where maximized belongs.
+            return self.focus(i);
+        }
+        let (vx, vy, vw, vh) = w.vis();
+        let (x, y) = (self.cam_x + p.0 / self.zoom - p.0, self.cam_y + p.1 / self.zoom - p.1);
+        let (x, y) = (keep_in(x, vx, vw, self.sw), keep_in(y, vy, vh, self.sh));
+        let h = w.hwnd;
+        self.animate_to(x, y, 1.0, true, Some(h));
+    }
+
+    /// Windows gliding to new canvas spots (`(id, from, to)`) alongside the
+    /// camera's current motion, or on their own if it's still.
+    pub(super) fn glide_windows(&mut self, moves: Vec<WinMove>) {
+        if moves.is_empty() {
+            return;
+        }
+        if self.anim.is_none() {
+            self.animate_to(self.cam_x, self.cam_y, self.zoom, false, None);
+        }
+        match self.anim.as_mut() {
+            Some(a) => a.moves.extend(moves),
+            None => {
+                for (id, _, to) in moves {
+                    if let Some(w) = self.wins.iter_mut().find(|w| w.id() == id) {
+                        (w.x, w.y) = to;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One frame of the windows a drag pushed aside easing after it.
+    /// Returns whether any moved.
+    pub(super) fn ease_pushes(&mut self) -> bool {
+        if self.pushes.is_empty() {
+            self.push_step = None;
+            return false;
+        }
+        let now = Instant::now();
+        let dt = self.push_step.map_or(1.0 / 120.0, |t| (now - t).as_secs_f64()).min(0.05);
+        self.push_step = Some(now);
+        let k = 1.0 - (-dt / PUSH_EASE).exp();
+        let wins = &mut self.wins;
+        self.pushes.retain(|&(id, (tx, ty))| {
+            let Some(w) = wins.iter_mut().find(|w| w.id() == id) else { return false };
+            (w.x, w.y) = (w.x + (tx - w.x) * k, w.y + (ty - w.y) * k);
+            let done = (tx - w.x).abs() < 0.5 && (ty - w.y).abs() < 0.5;
+            if done {
+                (w.x, w.y) = (tx, ty);
+            }
+            !done
+        });
+        self.dirty = true;
+        true
+    }
+
+    /// Pushed windows arrive at once (real windows are about to be placed).
+    pub(super) fn finish_pushes(&mut self) {
+        for (id, to) in std::mem::take(&mut self.pushes) {
+            if let Some(w) = self.wins.iter_mut().find(|w| w.id() == id) {
+                (w.x, w.y) = to;
+            }
+        }
+        self.push_step = None;
     }
 
     /// Outside the overview (e.g. the background's minimap) this brings the
@@ -217,6 +323,10 @@ impl Canvas {
     /// is restored instead, and a hidden tab is shown in its group first.
     pub(super) fn focus_window(&mut self, id: isize) {
         if self.add_pick(id) {
+            return;
+        }
+        if self.is_pipped(id) {
+            self.unpip(id, true);
             return;
         }
         if !self.shown {
@@ -241,11 +351,13 @@ impl Canvas {
     /// stops the ticker once nothing needs frames.
     pub(super) fn tick(&mut self) {
         let started = self.trace.begin();
+        let pushed = self.ease_pushes();
         self.step();
-        if self.pacer.pending() {
+        if pushed || self.pacer.pending() {
             self.update_view();
         }
-        let busy = self.anim.is_some() || self.resizing.is_some();
+        let pips = self.step_pips();
+        let busy = self.anim.is_some() || self.resizing.is_some() || pips || !self.pushes.is_empty();
         let holding = (self.gesture.engaged && self.fingers_down()) || self.drag.is_some();
         if !self.pacer.keep_going(busy, holding, Instant::now()) {
             self.ticker.stop();
@@ -291,6 +403,10 @@ impl Canvas {
         }
         self.update_view();
         if t >= 1.0 {
+            let early = self.anim.as_ref().is_some_and(|a| a.commit && a.not_before.is_some_and(|t| Instant::now() < t));
+            if early {
+                return;
+            }
             if down && self.anim.as_ref().is_some_and(|a| a.commit) {
                 // Resting fingers may still become a gesture: don't move the
                 // real windows and drop the overlay from under them. Wait at
@@ -388,6 +504,7 @@ impl Canvas {
             then: None,
             held: false,
             warmup: if self.fresh { WARMUP_FRAMES } else { 0 },
+            not_before: None,
         });
         self.fresh = false;
         self.ticker.start();
@@ -419,9 +536,53 @@ impl Canvas {
     }
 }
 
+/// Pushed windows close this much of the way to where they're going every
+/// PUSH_EASE seconds (1 - 1/e), so a hard shove reads as weight.
+const PUSH_EASE: f64 = 0.07;
+
+/// Camera coordinate `cam` along one axis, moved as little as it takes to
+/// show the span `lo .. lo + len` on a screen `screen` long (its start, if
+/// it's longer than the screen).
+fn keep_in(cam: f64, lo: f64, len: f64, screen: f64) -> f64 {
+    if len >= screen {
+        lo
+    } else {
+        cam.clamp(lo + len - screen, lo)
+    }
+}
+
+/// The system's double-click time and how far apart (x, y; px) its two
+/// clicks may be.
+fn double_click() -> (std::time::Duration, (f64, f64)) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDOUBLECLK, SM_CYDOUBLECLK};
+    unsafe {
+        let ms = GetDoubleClickTime().clamp(200, 900);
+        let (dx, dy) = (GetSystemMetrics(SM_CXDOUBLECLK).max(4), GetSystemMetrics(SM_CYDOUBLECLK).max(4));
+        (std::time::Duration::from_millis(ms as u64), (dx as f64, dy as f64))
+    }
+}
+
 /// Camera `(x, y, zoom)` that shows the canvas rect `(x0, y0, x1, y1)`
 /// centred in the screen area `(l, t, r, b)`, never closer than 0.85.
 fn fit_into((x0, y0, x1, y1): (f64, f64, f64, f64), (l, t, r, b): (f64, f64, f64, f64)) -> (f64, f64, f64) {
     let z = ((r - l) / (x1 - x0)).min((b - t) / (y1 - y0)).clamp(MIN_ZOOM, 0.85);
     ((x0 + x1) / 2.0 - (l + r) / 2.0 / z, (y0 + y1) / 2.0 - (t + b) / 2.0 / z, z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_in;
+
+    #[test]
+    fn stepping_in_keeps_the_spot_but_shows_the_window() {
+        // Already on screen: the camera stays where the click put it.
+        assert_eq!(keep_in(100.0, 300.0, 800.0, 1920.0), 100.0);
+        // Hanging off the right: just enough to bring its far edge in.
+        assert_eq!(keep_in(0.0, 1500.0, 800.0, 1920.0), 380.0);
+        // Off the left.
+        assert_eq!(keep_in(400.0, 200.0, 800.0, 1920.0), 200.0);
+        // Bigger than the screen: its start.
+        assert_eq!(keep_in(-50.0, 0.0, 2500.0, 1920.0), 0.0);
+    }
 }

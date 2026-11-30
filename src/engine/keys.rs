@@ -12,8 +12,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use std::sync::atomic::AtomicU16;
+
+use super::placement::Place;
 use super::{
-    HOTKEY_FIND, HOTKEY_NEXT_TAB, HOTKEY_OVERVIEW, HOTKEY_PREV_TAB, HOTKEY_QUIT, HOTKEY_TAB_1, HOTKEY_TIDY, WM_APP_SWITCH,
+    HOTKEY_FIND, HOTKEY_MANUAL, HOTKEY_NEXT_TAB, HOTKEY_OVERVIEW, HOTKEY_PIP, HOTKEY_PLACE_0, HOTKEY_PREV_TAB, HOTKEY_QUIT,
+    HOTKEY_SETTINGS, HOTKEY_SLOT_1, HOTKEY_SLOT_SAVE, HOTKEY_TAB_1, HOTKEY_TIDY, WM_APP_SLOT, WM_APP_SWITCH,
     WM_APP_SWITCH_END, WM_APP_TYPE,
 };
 use crate::settings::Settings;
@@ -52,12 +56,23 @@ pub fn register_hotkeys(hwnd: HWND, s: &Settings, suspended: bool) -> Vec<String
         (HOTKEY_QUIT, s.key_quit.clone(), s.key_quit.clone()),
         (HOTKEY_NEXT_TAB, s.key_next_tab.clone(), s.key_next_tab.clone()),
         (HOTKEY_PREV_TAB, s.key_prev_tab.clone(), s.key_prev_tab.clone()),
+        (HOTKEY_SETTINGS, s.key_settings.clone(), s.key_settings.clone()),
+        (HOTKEY_MANUAL, s.key_manual.clone(), s.key_manual.clone()),
+        (HOTKEY_PIP, s.key_pip.clone(), s.key_pip.clone()),
     ];
     // One setting, nine keys: its modifiers with 1 to 9. A refusal is
     // reported under the setting.
     for n in 1..=9 {
         let key = crate::hotkey::with_key(&s.key_tab_n, &n.to_string());
         bindings.push((HOTKEY_TAB_1 + n - 1, key, s.key_tab_n.clone()));
+    }
+    for (k, &p) in Place::ALL.iter().enumerate() {
+        bindings.push((HOTKEY_PLACE_0 + k as i32, s.key_place(p).clone(), s.key_place(p).clone()));
+    }
+    bindings.push((HOTKEY_SLOT_SAVE, s.key_layout_save.clone(), s.key_layout_save.clone()));
+    for n in 1..=9 {
+        let key = crate::hotkey::with_key(&s.key_layout_n, &n.to_string());
+        bindings.push((HOTKEY_SLOT_1 + n - 1, key, s.key_layout_n.clone()));
     }
     let mut failed = Vec::new();
     for (id, key, setting) in bindings {
@@ -126,6 +141,12 @@ fn tap_mask_key() {
 unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        if takeover(k, wp.0 as u32) {
+            return LRESULT(1);
+        }
+        if slot_key(k, wp.0 as u32) {
+            return LRESULT(1);
+        }
         if launcher(k, wp.0 as u32) {
             return LRESULT(1);
         }
@@ -137,6 +158,50 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
     }
     CallNextHookEx(None, code, wp, lp)
+}
+
+// ---- takeover mode ---------------------------------------------------------
+
+/// `WM_APP_TAKEOVER` codes.
+pub const TAKEOVER_TAB: usize = 0;
+pub const TAKEOVER_D: usize = 1;
+
+/// Takeover mode is on: Win+Tab and Win+D are Apeiron's.
+static TAKEOVER: AtomicBool = AtomicBool::new(false);
+/// The key (Tab or D) whose press was taken, so its release is too.
+static TAKEN: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_takeover(on: bool) {
+    TAKEOVER.store(on, Ordering::Release);
+}
+
+/// In takeover mode, Win+Tab opens the overview and Win+D shows the
+/// canvas desktop instead of Windows' own. True swallows the key.
+fn takeover(k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
+    if k.dwExtraInfo == OWN_KEYS || k.flags.contains(LLKHF_INJECTED) {
+        return false;
+    }
+    let vk = VIRTUAL_KEY(k.vkCode as u16);
+    let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if !down {
+        // The release of a key whose press was taken.
+        return TAKEN.compare_exchange(vk.0 as u8, 0, Ordering::AcqRel, Ordering::Acquire).is_ok();
+    }
+    if !TAKEOVER.load(Ordering::Acquire) || !matches!(vk, VK_TAB | VK_D) {
+        return false;
+    }
+    let held = |v: VIRTUAL_KEY| unsafe { GetAsyncKeyState(v.0 as i32) } < 0;
+    if !(held(VK_LWIN) || held(VK_RWIN)) || [VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(held) {
+        return false;
+    }
+    // Auto-repeat: still ours, but only the first press acts.
+    if TAKEN.swap(vk.0 as u8, Ordering::AcqRel) != vk.0 as u8 {
+        // Windows saw the Windows key go down and nothing else: it would
+        // open Start when it comes up. An unassigned key in between stops that.
+        send_keys(&[(VIRTUAL_KEY(VK_MASK), false), (VIRTUAL_KEY(VK_MASK), true)]);
+        post(super::WM_APP_TAKEOVER, if vk == VK_TAB { TAKEOVER_TAB } else { TAKEOVER_D });
+    }
+    true
 }
 
 // ---- the launcher ----------------------------------------------------------
@@ -263,6 +328,59 @@ fn typed_char(k: &KBDLLHOOKSTRUCT) -> Option<char> {
         }
         char::from_u32(buf[0] as u32).filter(|c| !c.is_control())
     }
+}
+
+// ---- layout slots in the overview -----------------------------------------
+
+/// The overview is up with the pointer on empty canvas: Ctrl+S saves the
+/// layout into the next free slot, 1 to 9 restore a saved one.
+static SLOT_ARMED: AtomicBool = AtomicBool::new(false);
+/// Bit `n` set: slot `n` is saved (a digit for an empty one is left alone,
+/// so it can still start a search).
+static SLOTS_SAVED: AtomicU16 = AtomicU16::new(0);
+
+pub fn set_slot_keys(on: bool) {
+    SLOT_ARMED.store(on, Ordering::Release);
+}
+
+pub fn set_saved_slots(mask: u16) {
+    SLOTS_SAVED.store(mask, Ordering::Release);
+}
+
+/// The slot a key press in the overview asks for: Some(0) to save, Some(n)
+/// to restore slot `n`. `vk` with Ctrl (and nothing else) or bare.
+fn slot_for_key(vk: u32, ctrl: bool, other_mods: bool, saved: u16) -> Option<usize> {
+    if other_mods {
+        return None;
+    }
+    if ctrl {
+        return (vk == 'S' as u32).then_some(0);
+    }
+    let n = match vk {
+        0x31..=0x39 => vk - 0x30,
+        0x61..=0x69 => vk - 0x60,
+        _ => return None,
+    };
+    (saved & (1 << n) != 0).then_some(n as usize)
+}
+
+/// True swallows the key.
+fn slot_key(k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
+    if k.dwExtraInfo == OWN_KEYS || k.flags.contains(LLKHF_INJECTED) {
+        return false;
+    }
+    if !matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) || !SLOT_ARMED.load(Ordering::Acquire) || CAPTURING.load(Ordering::Acquire) {
+        return false;
+    }
+    let held = |v: VIRTUAL_KEY| unsafe { GetAsyncKeyState(v.0 as i32) } < 0;
+    let ctrl = held(VK_CONTROL);
+    let other = [VK_MENU, VK_LWIN, VK_RWIN, VK_SHIFT].into_iter().any(held);
+    let Some(n) = slot_for_key(k.vkCode, ctrl, other, SLOTS_SAVED.load(Ordering::Acquire)) else { return false };
+    if !pointer_on_overlay() {
+        return false;
+    }
+    post(WM_APP_SLOT, n);
+    true
 }
 
 // ---- peek ------------------------------------------------------------------
@@ -404,5 +522,24 @@ fn handle(k: &KBDLLHOOKSTRUCT, msg: u32) -> Option<bool> {
         VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU | VK_LMENU | VK_RMENU => None,
         // Anything else while switching would reach the app as Alt+key.
         _ => Some(true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_keys_in_the_overview() {
+        let saved = (1 << 2) | (1 << 9);
+        assert_eq!(slot_for_key('S' as u32, true, false, saved), Some(0));
+        assert_eq!(slot_for_key('S' as u32, true, true, saved), None);
+        assert_eq!(slot_for_key('S' as u32, false, false, saved), None);
+        assert_eq!(slot_for_key(0x32, false, false, saved), Some(2));
+        assert_eq!(slot_for_key(0x69, false, false, saved), Some(9));
+        // Empty slots and Ctrl+digit are left for typing.
+        assert_eq!(slot_for_key(0x33, false, false, saved), None);
+        assert_eq!(slot_for_key(0x32, true, false, saved), None);
+        assert_eq!(slot_for_key(0x30, false, false, u16::MAX), None);
     }
 }

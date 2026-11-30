@@ -1,8 +1,14 @@
 //! The settings window, opened from the tray: a sidebar of pages (General,
-//! Touchpad, Keyboard, Canvas, Smart camera, About), each a few labelled
-//! groups of controls that apply the moment they change. Only one window is
-//! ever open.
+//! Touchpad, Keyboard, Canvas, Background, Smart camera, Layouts, How to
+//! use, About), each a few labelled groups of controls that apply the moment
+//! they change. Only one window is ever open.
 
+mod background;
+mod help;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
@@ -14,8 +20,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
 
 use super::theme;
+use crate::engine::placement::Place;
 use crate::hotkey;
-use crate::settings::{self, Background, GestureAction, Limits, Settings};
+use crate::settings::{self, GestureAction, GestureStyle, Limits, Settings};
+use crate::slots::{self as layout_slots, Slots};
 use crate::shared::{Command, EngineHandle, Shared};
 
 const SIDEBAR: u32 = 0x16171b;
@@ -31,8 +39,24 @@ struct Open(WindowHandle<SettingsView>);
 impl Global for Open {}
 
 pub fn open(cx: &mut App, shared: &Shared, engine: &EngineHandle) {
+    open_on(cx, shared, engine, None);
+}
+
+/// The settings window on its How to use page.
+pub fn open_manual(cx: &mut App, shared: &Shared, engine: &EngineHandle) {
+    open_on(cx, shared, engine, Some(Page::Manual));
+}
+
+/// Opens the window (or brings the open one to the front), on `page` if given.
+fn open_on(cx: &mut App, shared: &Shared, engine: &EngineHandle, page: Option<Page>) {
     if let Some(&Open(handle)) = cx.try_global::<Open>() {
-        if handle.update(cx, |_, window, _| bring_to_front(window)).is_ok() {
+        let shown = handle.update(cx, |view, window, cx| {
+            bring_to_front(window);
+            if let Some(page) = page {
+                view.go(page, cx);
+            }
+        });
+        if shown.is_ok() {
             return;
         }
     }
@@ -48,11 +72,13 @@ pub fn open(cx: &mut App, shared: &Shared, engine: &EngineHandle) {
             shared,
             engine,
             focus: cx.focus_handle(),
-            page: preview_page(),
+            page: page.unwrap_or_else(preview_page),
             picking: None,
             recording: None,
             record_hint: false,
             layout_reset: false,
+            thumbs: HashMap::new(),
+            slots: Slots::load(),
         });
         window.focus(&view.read(cx).focus);
         view
@@ -96,6 +122,16 @@ fn dark_caption(window: &mut Window) {
     }
 }
 
+/// The saved layouts changed: an open window shows them again.
+pub fn refresh(cx: &mut App) {
+    if let Some(&Open(handle)) = cx.try_global::<Open>() {
+        let _ = handle.update(cx, |view, _, cx| {
+            view.slots = Slots::load();
+            cx.notify();
+        });
+    }
+}
+
 fn preview_page() -> Page {
     #[cfg(debug_assertions)]
     if let Ok(name) = std::env::var("APEIRON_PAGE") {
@@ -115,11 +151,24 @@ enum Page {
     Canvas,
     Camera,
     About,
+    Background,
+    Manual,
+    Layouts,
 }
 
 impl Page {
-    const ALL: [Page; 7] =
-        [Page::General, Page::Touchpad, Page::Mouse, Page::Keyboard, Page::Canvas, Page::Camera, Page::About];
+    const ALL: [Page; 10] = [
+        Page::General,
+        Page::Touchpad,
+        Page::Mouse,
+        Page::Keyboard,
+        Page::Canvas,
+        Page::Background,
+        Page::Camera,
+        Page::Layouts,
+        Page::Manual,
+        Page::About,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -130,6 +179,9 @@ impl Page {
             Page::Canvas => "Canvas",
             Page::Camera => "Smart camera",
             Page::About => "About",
+            Page::Background => "Background",
+            Page::Manual => "How to use",
+            Page::Layouts => "Layouts",
         }
     }
 
@@ -142,6 +194,9 @@ impl Page {
             Page::Canvas => "\u{E8B9}",
             Page::Camera => "\u{E71E}",
             Page::About => "\u{E946}",
+            Page::Background => "\u{E771}",
+            Page::Manual => "\u{E897}",
+            Page::Layouts => "\u{E8A9}",
         }
     }
 
@@ -151,9 +206,12 @@ impl Page {
             Page::Touchpad => "How the canvas moves under your fingers, and what extra gestures do.",
             Page::Mouse => "Middle-drag to pan, and what the buttons and screen corners do.",
             Page::Keyboard => "Global shortcuts and the Alt+Tab window switcher.",
-            Page::Canvas => "What the canvas looks like and how windows are arranged on it.",
+            Page::Canvas => "What the canvas shows and how windows are arranged on it.",
             Page::Camera => "Small helpers that tidy up where the camera and windows come to rest.",
             Page::About => "",
+            Page::Background => "What's behind your windows, and how it softens as you zoom out.",
+            Page::Manual => "Everything Apeiron does, at a glance.",
+            Page::Layouts => "Save the whole arrangement of windows and put it back later, apps and all.",
         }
     }
 }
@@ -168,26 +226,57 @@ enum Key {
     NextTab,
     PrevTab,
     TabN,
+    Settings,
+    Manual,
+    Pip,
+    /// Move & Resize.
+    Place(Place),
+    LayoutSave,
+    LayoutN,
 }
 
 impl Key {
-    const ALL: [Key; 7] = [Key::Overview, Key::Find, Key::Tidy, Key::Quit, Key::NextTab, Key::PrevTab, Key::TabN];
+    /// The Keyboard page's general shortcuts.
+    const GENERAL: [Key; 10] = [
+        Key::Overview,
+        Key::Find,
+        Key::Tidy,
+        Key::Quit,
+        Key::NextTab,
+        Key::PrevTab,
+        Key::TabN,
+        Key::Settings,
+        Key::Manual,
+        Key::Pip,
+    ];
+    const LAYOUTS: [Key; 2] = [Key::LayoutSave, Key::LayoutN];
 
-    fn field(self) -> fn(&mut Settings) -> &mut String {
+    /// Every rebindable shortcut.
+    fn all() -> impl Iterator<Item = Key> {
+        Key::GENERAL.into_iter().chain(Place::ALL.map(Key::Place)).chain(Key::LAYOUTS)
+    }
+
+    fn field(self, s: &mut Settings) -> &mut String {
         match self {
-            Key::Overview => |s| &mut s.key_overview,
-            Key::Find => |s| &mut s.key_find,
-            Key::Tidy => |s| &mut s.key_tidy,
-            Key::Quit => |s| &mut s.key_quit,
-            Key::NextTab => |s| &mut s.key_next_tab,
-            Key::PrevTab => |s| &mut s.key_prev_tab,
-            Key::TabN => |s| &mut s.key_tab_n,
+            Key::Overview => &mut s.key_overview,
+            Key::Find => &mut s.key_find,
+            Key::Tidy => &mut s.key_tidy,
+            Key::Quit => &mut s.key_quit,
+            Key::NextTab => &mut s.key_next_tab,
+            Key::PrevTab => &mut s.key_prev_tab,
+            Key::TabN => &mut s.key_tab_n,
+            Key::Settings => &mut s.key_settings,
+            Key::Manual => &mut s.key_manual,
+            Key::Pip => &mut s.key_pip,
+            Key::Place(p) => s.key_place_mut(p),
+            Key::LayoutSave => &mut s.key_layout_save,
+            Key::LayoutN => &mut s.key_layout_n,
         }
     }
 
     fn get(self, s: &Settings) -> String {
         let mut s = s.clone();
-        (self.field())(&mut s).clone()
+        self.field(&mut s).clone()
     }
 
     fn id(self) -> &'static str {
@@ -199,6 +288,12 @@ impl Key {
             Key::NextTab => "key_next_tab",
             Key::PrevTab => "key_prev_tab",
             Key::TabN => "key_tab_n",
+            Key::Settings => "key_settings",
+            Key::Manual => "key_manual",
+            Key::Pip => "key_pip",
+            Key::Place(p) => p.id(),
+            Key::LayoutSave => "key_layout_save",
+            Key::LayoutN => "key_layout_n",
         }
     }
 
@@ -211,6 +306,12 @@ impl Key {
             Key::NextTab => "Next tab",
             Key::PrevTab => "Previous tab",
             Key::TabN => "Go to tab 1 to 9",
+            Key::Settings => "Settings",
+            Key::Manual => "How to use",
+            Key::Pip => "Picture in Picture",
+            Key::Place(p) => p.label(),
+            Key::LayoutSave => "Save layout",
+            Key::LayoutN => "Restore layout 1 to 9",
         }
     }
 
@@ -223,13 +324,19 @@ impl Key {
             Key::NextTab => "In the tab group in front, wrapping around.",
             Key::PrevTab => "In the tab group in front, wrapping around.",
             Key::TabN => "These keys with 1 to 9 pick that tab in the group in front; 9 is the last.",
+            Key::Place(p) => p.hint(),
+            Key::LayoutSave => "Into the next free slot; with all nine taken, over the oldest.",
+            Key::LayoutN => "These keys with 1 to 9 put that saved layout back.",
+            Key::Settings => "Opens this window.",
+            Key::Manual => "Opens the How to use page: every gesture and key.",
+            Key::Pip => "Shrinks the window in front into a live tile in a corner, or brings the last one back.",
         }
     }
 
     /// The key caps to draw: tab N's stand for nine shortcuts.
     fn caps(self, combo: &str) -> Vec<String> {
         let mut caps = hotkey::caps(combo);
-        if self == Key::TabN {
+        if matches!(self, Key::TabN | Key::LayoutN) {
             if let Some(last) = caps.last_mut() {
                 *last = "1\u{2013}9".into();
             }
@@ -251,6 +358,18 @@ struct SettingsView {
     record_hint: bool,
     /// "Reset saved layout" was pressed while this window was open.
     layout_reset: bool,
+    /// Small previews of background pictures, made off the UI thread.
+    thumbs: HashMap<PathBuf, Thumb>,
+    /// The saved layout slots, as last read.
+    slots: Slots,
+}
+
+/// A background picture's preview.
+enum Thumb {
+    Loading,
+    Ready(Arc<RenderImage>),
+    /// The file couldn't be read as a picture.
+    Failed,
 }
 
 impl Drop for SettingsView {
@@ -276,6 +395,7 @@ impl SettingsView {
             return;
         }
         after.save();
+        crate::wallpaper::follow(crate::wallpaper::Source::of(&after));
         if before.autostart != after.autostart {
             crate::autostart::sync(&after);
         }
@@ -334,20 +454,20 @@ impl SettingsView {
         match k.key.as_str() {
             "escape" if bare => self.stop_recording(cx),
             "backspace" | "delete" if bare => {
-                self.apply(cx, |s| (key.field())(s).clear());
+                self.apply(cx, |s| key.field(s).clear());
                 self.stop_recording(cx);
             }
             name => match hotkey::from_press(name, m.control, m.alt, m.shift, m.platform) {
                 Some(combo) => {
                     self.apply(cx, |s| {
                         // One shortcut per action: whatever had it lets go.
-                        for other in Key::ALL {
-                            let f = (other.field())(s);
+                        for other in Key::all() {
+                            let f = other.field(s);
                             if *f == combo {
                                 f.clear();
                             }
                         }
-                        *(key.field())(s) = combo;
+                        *key.field(s) = combo;
                     });
                     self.stop_recording(cx);
                 }
@@ -552,25 +672,31 @@ impl SettingsView {
         })
     }
 
-    /// A segmented control picking the canvas background.
-    fn background(&self, value: Background, cx: &mut Context<Self>) -> Div {
-        let options = [("Wallpaper", Background::Wallpaper), ("Dot grid", Background::DotGrid)];
+    /// A segmented control picking the touchpad scheme.
+    fn gesture_style(&self, value: GestureStyle, cx: &mut Context<Self>) -> Div {
+        let options = [("Canvas", GestureStyle::Canvas), ("Classic", GestureStyle::Classic)];
         let segments = options.into_iter().enumerate().map(|(i, (name, option))| {
             let on = option == value;
             div()
-                .id(("background", i))
+                .id(("gesture_style", i))
                 .px(px(12.))
                 .py(px(5.))
                 .rounded(px(6.))
                 .when(on, |d| d.bg(theme::color(theme::ACCENT)).text_color(theme::color(0xffffff)))
                 .when(!on, |d| {
                     d.cursor_pointer().hover(|s| s.bg(theme::color(CONTROL_HOVER))).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| this.apply(cx, |s| s.background = option),
+                        move |this, _: &ClickEvent, _, cx| this.apply(cx, |s| s.gesture_style = option),
                     ))
                 })
                 .child(name)
         });
-        row("Background", "Your wallpaper as one endless scene, or a calm dot grid.").child(
+        let hint = match value {
+            GestureStyle::Canvas => {
+                "Two fingers scroll and pinch the canvas; four fingers drag it from anywhere, tap for the overview, spread for the desktop."
+            }
+            GestureStyle::Classic => "Three fingers pan and pinch from anywhere; four-finger swipes do what they're set to below.",
+        };
+        row("Gestures", hint).child(
             div()
                 .flex_none()
                 .flex()
@@ -643,13 +769,13 @@ impl SettingsView {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let default = key.get(&Settings::default());
                         this.apply(cx, |s| {
-                            for other in Key::ALL {
-                                let f = (other.field())(s);
+                            for other in Key::all() {
+                                let f = other.field(s);
                                 if *f == default {
                                     f.clear();
                                 }
                             }
-                            *(key.field())(s) = default;
+                            *key.field(s) = default;
                         });
                     }))
                     .child("\u{E7A7}")
@@ -660,7 +786,7 @@ impl SettingsView {
 
     fn button(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         text: &'static str,
         on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -710,6 +836,25 @@ impl SettingsView {
                 |s| &mut s.canvas,
                 cx,
             )]),
+            section("Desktop"),
+            card(vec![
+                self.toggle(
+                    "desktop_on_canvas",
+                    "Desktop files on the canvas",
+                    "The files on your desktop lie on the canvas, where the screen first was, and pan and zoom with it. Double-click to open, drag to move, F2 to rename, right-click for the usual menu. Windows' own desktop icons hide meanwhile.",
+                    s.desktop_on_canvas,
+                    |s| &mut s.desktop_on_canvas,
+                    cx,
+                ),
+                self.toggle(
+                    "takeover",
+                    "Take over from Windows",
+                    "The taskbar hides until you point at the bottom of the screen, Win+Tab opens the overview, Win+D shows the desktop on the canvas, and Windows' own three- and four-finger touchpad gestures turn off so Apeiron gets them. Everything goes back as it was when Apeiron quits or is paused.",
+                    s.takeover,
+                    |s| &mut s.takeover,
+                    cx,
+                ),
+            ]),
             section("Startup"),
             card(vec![
                 self.toggle("autostart", "Start with Windows", "Apeiron opens when you sign in.", s.autostart, |s| &mut s.autostart, cx),
@@ -768,7 +913,23 @@ impl SettingsView {
 
     fn touchpad(&mut self, s: &Settings, cx: &mut Context<Self>) -> Vec<Div> {
         let times = |v: f64| format!("{v:.2}×");
+        let canvas = s.gesture_style == GestureStyle::Canvas;
+        let mut gestures = Vec::new();
+        if !canvas {
+            gestures.extend([
+                self.picker("four_up", "↑", "Four fingers up", s.four_up, |s| &mut s.four_up, cx),
+                self.picker("four_down", "↓", "Four fingers down", s.four_down, |s| &mut s.four_down, cx),
+                self.picker("four_left", "←", "Four fingers left", s.four_left, |s| &mut s.four_left, cx),
+                self.picker("four_right", "→", "Four fingers right", s.four_right, |s| &mut s.four_right, cx),
+            ]);
+        }
+        gestures.extend([
+            self.picker("four_tap", "◉", "Four-finger tap", s.four_tap, |s| &mut s.four_tap, cx),
+            self.picker("three_tap", "●", "Three-finger tap", s.three_tap, |s| &mut s.three_tap, cx),
+        ]);
         vec![
+            section("Style"),
+            card(vec![self.gesture_style(s.gesture_style, cx)]),
             section("Moving around"),
             card(vec![
                 self.toggle(
@@ -781,8 +942,12 @@ impl SettingsView {
                 ),
                 self.toggle(
                     "two",
-                    "Two fingers on the desktop",
-                    "Pan and pinch while the pointer is over empty canvas.",
+                    if canvas { "Two fingers on the canvas" } else { "Two fingers on the desktop" },
+                    if canvas {
+                        "Scroll and pinch the canvas over the desktop and in the overview. Over a window, pinch out to see the canvas."
+                    } else {
+                        "Pan and pinch while the pointer is over empty canvas."
+                    },
                     s.two_finger_canvas,
                     |s| &mut s.two_finger_canvas,
                     cx,
@@ -807,24 +972,21 @@ impl SettingsView {
             note(
                 "Four-finger gestures only reach Apeiron once Windows' own are off: Settings › Bluetooth & devices › Touchpad › Four-finger gestures › Nothing.",
             ),
-            card(vec![
-                self.picker("four_up", "↑", "Four fingers up", s.four_up, |s| &mut s.four_up, cx),
-                self.picker("four_down", "↓", "Four fingers down", s.four_down, |s| &mut s.four_down, cx),
-                self.picker("four_left", "←", "Four fingers left", s.four_left, |s| &mut s.four_left, cx),
-                self.picker("four_right", "→", "Four fingers right", s.four_right, |s| &mut s.four_right, cx),
-                self.picker("four_tap", "◉", "Four-finger tap", s.four_tap, |s| &mut s.four_tap, cx),
-                self.picker("three_tap", "●", "Three-finger tap", s.three_tap, |s| &mut s.three_tap, cx),
-            ]),
+            card(gestures),
         ]
     }
 
     fn keyboard(&mut self, s: &Settings, cx: &mut Context<Self>) -> Vec<Div> {
         let taken = self.shared.hotkeys_taken.read().map(|t| t.clone()).unwrap_or_default();
-        let shortcuts = Key::ALL.into_iter().map(|k| self.shortcut(k, s, &taken, cx)).collect();
+        let shortcuts = Key::GENERAL.into_iter().map(|k| self.shortcut(k, s, &taken, cx)).collect();
+        let places = Place::ALL.into_iter().map(|p| self.shortcut(Key::Place(p), s, &taken, cx)).collect();
         vec![
             section("Shortcuts"),
             note("Click a shortcut, then press the new keys. Backspace clears it, Esc cancels."),
             card(shortcuts),
+            section("Move & Resize"),
+            note("Puts the window in front in part of the screen it's on, edge to edge. In the overview, the camera steps into it first."),
+            card(places),
             section("Window switcher"),
             card(vec![self.toggle(
                 "alt_tab",
@@ -873,24 +1035,10 @@ impl SettingsView {
     }
 
     fn canvas(&mut self, s: &Settings, cx: &mut Context<Self>) -> Vec<Div> {
-        let backdrop = match s.background {
-            Background::Wallpaper => self.stepper(
-                "parallax",
-                "Wallpaper depth",
-                "How far the wallpaper drifts as you pan: lower feels further away.",
-                s.parallax,
-                settings::PARALLAX,
-                |v| if v <= 0.0 { "Still".into() } else { format!("{:.0}%", v * 100.0) },
-                |s| &mut s.parallax,
-                cx,
-            ),
-            Background::DotGrid => self.toggle("grid", "Dots", "", s.show_grid, |s| &mut s.show_grid, cx),
-        };
         vec![
             section("Look"),
+            note("The background, its blur and its dim have a page of their own: Background."),
             card(vec![
-                self.background(s.background, cx),
-                backdrop,
                 self.toggle(
                     "labels",
                     "Window labels",
@@ -1008,9 +1156,17 @@ impl SettingsView {
                 self.toggle(
                     "window_snap",
                     "Snap windows while dragging",
-                    "Line edges up with neighbours. Hold Alt to drag freely.",
+                    "Line edges up with neighbours, and settle on the dots of the dot grid. Hold Alt to drag freely.",
                     s.window_snap,
                     |s| &mut s.window_snap,
+                    cx,
+                ),
+                self.toggle(
+                    "push_aside",
+                    "Windows push each other",
+                    "A dragged window slides the ones it runs into out of its way. Hold Alt to drag over them.",
+                    s.push_aside,
+                    |s| &mut s.push_aside,
                     cx,
                 ),
                 self.toggle(
@@ -1038,6 +1194,69 @@ impl SettingsView {
                     cx,
                 ),
             ]),
+        ]
+    }
+
+    fn layouts(&mut self, s: &Settings, cx: &mut Context<Self>) -> Vec<Div> {
+        let taken = self.shared.hotkeys_taken.read().map(|t| t.clone()).unwrap_or_default();
+        let keys = Key::LAYOUTS.into_iter().map(|k| self.shortcut(k, s, &taken, cx)).collect();
+        let now = crate::layout::unix_now();
+        let rows = (1..=layout_slots::SLOTS)
+            .map(|n| {
+                let slot = self.slots.get(n);
+                let (name, hint): (SharedString, SharedString) = match slot {
+                    Some(sl) => {
+                        let count = sl.windows.len();
+                        let windows = if count == 1 { "1 window".to_string() } else { format!("{count} windows") };
+                        (sl.name.clone().into(), format!("{windows} \u{00b7} saved {}", layout_slots::ago(sl.saved, now)).into())
+                    }
+                    None => ("Empty".into(), "".into()),
+                };
+                let saved = slot.is_some();
+                let label = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(cap(n.to_string()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(div().when(!saved, |d| d.text_color(theme::color(theme::TEXT_DIM))).child(name))
+                            .when(saved, |d| d.child(dim(hint).text_size(px(12.)))),
+                    );
+                let mut buttons = div().flex_none().flex().items_center().gap(px(6.));
+                if saved {
+                    buttons = buttons.child(self.button(("slot_restore", n as usize), "Restore", move |this, _| {
+                        this.engine.send(Command::RestoreSlot(n))
+                    }, cx));
+                }
+                buttons = buttons.child(self.button(
+                    ("slot_save", n as usize),
+                    if saved { "Replace" } else { "Save here" },
+                    move |this, _| this.engine.send(Command::SaveSlot(Some(n))),
+                    cx,
+                ));
+                if saved {
+                    buttons = buttons.child(self.button(("slot_delete", n as usize), "Delete", move |this, _| {
+                        this.engine.send(Command::DeleteSlot(n))
+                    }, cx));
+                }
+                div().flex().items_center().gap(px(16.)).px(px(16.)).py(px(10.)).min_h(px(52.)).child(label).child(buttons)
+            })
+            .collect();
+        vec![
+            section("Shortcuts"),
+            card(keys),
+            note("In the overview, with the pointer on empty canvas: Ctrl+S saves into the next free slot and 1 to 9 put a saved one back."),
+            section("Saved layouts"),
+            note("A layout keeps where the camera was and every window's spot, size and tabs. Apps closed since are started again and their windows go back in place."),
+            card(rows),
         ]
     }
 
@@ -1152,6 +1371,9 @@ impl Render for SettingsView {
             Page::Canvas => self.canvas(&s, cx),
             Page::Camera => self.camera(&s, cx),
             Page::About => self.about(cx),
+            Page::Background => self.background_page(&s, cx),
+            Page::Manual => self.manual(&s),
+            Page::Layouts => self.layouts(&s, cx),
         };
         let header = (page != Page::About).then(|| {
             div()

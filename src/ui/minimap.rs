@@ -106,7 +106,7 @@ pub fn panel_rect(screen_w: f64, scale: f64) -> (f64, f64, f64, f64) {
 
 /// Whether there's anything to map.
 fn has_content(snap: &Snapshot) -> bool {
-    (!snap.windows.is_empty() || !snap.away.is_empty()) && snap.zoom > 0.0
+    (!snap.windows.is_empty() || !snap.away.is_empty() || !snap.pips.is_empty()) && snap.zoom > 0.0
 }
 
 /// The map as part of a fullscreen view, in the screen's corner.
@@ -141,13 +141,22 @@ fn panel(snap: &Snapshot, engine: &EngineHandle) -> Option<Div> {
         .iter()
         .map(|w| MapWin { rect: (w.x, w.y, w.w, w.h), id: w.id, focused: false, lit: lit(w.id), selected: false })
         .collect();
+    // Windows in picture in picture, at the spot they go back to.
+    let pips: Vec<MapWin> = snap
+        .pips
+        .iter()
+        .map(|p| {
+            let w = &p.info;
+            MapWin { rect: (w.x, w.y, w.w, w.h), id: w.id, focused: false, lit: lit(w.id), selected: false }
+        })
+        .collect();
     let view: Rect = (snap.cam_x, snap.cam_y, snap.screen_w / snap.zoom, snap.screen_h / snap.zoom);
     let engine = engine.clone();
     // The hovered window's name inside the panel (outside it, window
     // thumbnails would cover it), at the edge away from that window.
-    let fitted = Map::fit(wins.iter().chain(&away).map(|v| v.rect).chain([view]), WIDTH as f64, HEIGHT as f64);
+    let fitted = Map::fit(wins.iter().chain(&away).chain(&pips).map(|v| v.rect).chain([view]), WIDTH as f64, HEIGHT as f64);
     let tip = in_map
-        .and_then(|id| snap.windows.iter().chain(&snap.away).find(|w| w.id == id))
+        .and_then(|id| snap.windows.iter().chain(&snap.away).chain(snap.pips.iter().map(|p| &p.info)).find(|w| w.id == id))
         .filter(|w| !w.title.is_empty() || !w.exe.is_empty())
         .map(|w| {
             let t = if w.title.is_empty() { w.exe.clone() } else { w.title.clone() };
@@ -175,7 +184,7 @@ fn panel(snap: &Snapshot, engine: &EngineHandle) -> Option<Div> {
         .border_1()
         .border_color(theme::color_a(theme::BORDER))
         .child(
-            canvas(|_, _, _| (), move |bounds, _, window, _| paint(bounds, window, &wins, &away, view, engine))
+            canvas(|_, _, _| (), move |bounds, _, window, _| paint(bounds, window, &wins, &away, &pips, view, engine))
                 .size_full(),
         )
         .children(tip);
@@ -353,9 +362,17 @@ fn paint_icon(window: &mut Window, b: Bounds<Pixels>, id: isize, dim: bool) {
     let _ = window.paint_image(Bounds::new(at, size(s, s)), Corners::default(), image, 0, dim);
 }
 
-fn paint(bounds: Bounds<Pixels>, window: &mut Window, wins: &[MapWin], away: &[MapWin], view: Rect, engine: EngineHandle) {
+fn paint(
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    wins: &[MapWin],
+    away: &[MapWin],
+    pips: &[MapWin],
+    view: Rect,
+    engine: EngineHandle,
+) {
     let (w, h) = (f32::from(bounds.size.width) as f64, f32::from(bounds.size.height) as f64);
-    let fitted = Map::fit(wins.iter().chain(away).map(|v| v.rect).chain([view]), w, h);
+    let fitted = Map::fit(wins.iter().chain(away).chain(pips).map(|v| v.rect).chain([view]), w, h);
     let Some(map) = DRAG.get().or(fitted) else { return };
 
     let text = theme::color(theme::TEXT);
@@ -365,6 +382,13 @@ fn paint(bounds: Bounds<Pixels>, window: &mut Window, wins: &[MapWin], away: &[M
         let (fill, edge) = if a.lit { (0.12, 0.8) } else { (0.04, 0.45) };
         window.paint_quad(quad(b, px(2.0), text.opacity(fill), px(1.0), text.opacity(edge), BorderStyle::Dashed));
         paint_icon(window, b, a.id, true);
+    }
+    // In picture in picture: an accent outline, dashed, where it goes back.
+    for p in pips {
+        let b = map.bounds(bounds.origin, p.rect, 3.0);
+        let (fill, edge) = if p.lit { (0.22, 1.0) } else { (0.1, 0.75) };
+        window.paint_quad(quad(b, px(2.0), accent.opacity(fill), px(1.5), accent.opacity(edge), BorderStyle::Dashed));
+        paint_icon(window, b, p.id, false);
     }
     for v in wins {
         let b = map.bounds(bounds.origin, v.rect, 2.0);
@@ -407,7 +431,7 @@ fn paint(bounds: Bounds<Pixels>, window: &mut Window, wins: &[MapWin], away: &[M
         .iter()
         .rev()
         .map(|v| (map.bounds(bounds.origin, v.rect, 2.0), v.id))
-        .chain(away.iter().map(|a| (map.bounds(bounds.origin, a.rect, 3.0), a.id)))
+        .chain(away.iter().chain(pips).map(|a| (map.bounds(bounds.origin, a.rect, 3.0), a.id)))
         .collect();
     let hover_hits = hits.clone();
     let (down, moved) = (engine.clone(), engine.clone());

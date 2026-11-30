@@ -7,10 +7,13 @@
 
 pub mod backdrop;
 pub mod canvas_view;
+pub mod desk;
 pub mod labels;
+pub mod manual;
 pub mod menu;
 pub mod minimap;
 pub mod motion;
+pub mod pip;
 pub mod search;
 pub mod settings_window;
 pub mod strips;
@@ -105,7 +108,7 @@ pub fn run(shared: Shared, engine: EngineHandle, ui_rx: async_channel::Receiver<
     let redraw = shared.clone();
     crate::icons::start(move || redraw.redraw());
     let redraw = shared.clone();
-    crate::wallpaper::start(move || redraw.redraw());
+    crate::wallpaper::start(crate::wallpaper::Source::of(&shared.settings()), move || redraw.redraw());
     strips::watch_hover(shared.clone());
     Application::new().run(move |cx: &mut App| {
         let Some(canvases) = open_canvases(cx, &shared, &engine) else {
@@ -129,6 +132,7 @@ pub fn run(shared: Shared, engine: EngineHandle, ui_rx: async_channel::Receiver<
             let mut menu_shown = None;
             let mut strips: Vec<strips::Strip> = Vec::new();
             let mut hint: Option<strips::Hint> = None;
+            let mut pip_bar: Option<pip::PipBar> = None;
             let mut map = map;
             while let Ok(event) = ui_rx.recv().await {
                 if event == UiEvent::Screen {
@@ -191,6 +195,16 @@ pub fn run(shared: Shared, engine: EngineHandle, ui_rx: async_channel::Receiver<
                         });
                         strip_paint.extend(strips[..n].iter().map(|s| s.hwnd));
                     }
+                    // The bar over the picture-in-picture tile under the mouse.
+                    if pip::wanted(&snap) && pip_bar.is_none() {
+                        let _ = cx.update(|cx| pip_bar = pip::open(cx, &shared));
+                    }
+                    if let Some(b) = pip_bar.as_mut() {
+                        if b.place(&snap) {
+                            let _ = cx.update(|cx| b.handle.update(cx, |_, _, cx| cx.notify()));
+                            strip_paint.push(b.hwnd);
+                        }
+                    }
                     if let Some(m) = map.as_mut() {
                         if m.place(&snap, shared.settings().show_minimap) {
                             let _ = cx.update(|cx| m.handle.update(cx, |_, _, cx| cx.notify()));
@@ -247,9 +261,14 @@ pub fn run(shared: Shared, engine: EngineHandle, ui_rx: async_channel::Receiver<
                         }
                     }
                     UiEvent::OpenSettings => settings_window::open(cx, &shared, &engine),
+                    UiEvent::OpenManual => settings_window::open_manual(cx, &shared, &engine),
                     UiEvent::Quit => cx.quit(),
                     UiEvent::Screen | UiEvent::TabsMoved => {}
                     UiEvent::Update => crate::tray::show_update(),
+                    UiEvent::LayoutsChanged => {
+                        crate::tray::show_layouts(&shared.settings());
+                        settings_window::refresh(cx);
+                    }
                 });
                 // Out here GPUI isn't mid-update, so the paint it runs
                 // synchronously can take the app.
