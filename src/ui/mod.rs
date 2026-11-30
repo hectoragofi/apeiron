@@ -8,6 +8,7 @@
 pub mod backdrop;
 pub mod canvas_view;
 pub mod labels;
+pub mod manual;
 pub mod menu;
 pub mod minimap;
 pub mod motion;
@@ -105,7 +106,7 @@ pub fn run(shared: Shared, engine: EngineHandle, ui_rx: async_channel::Receiver<
     let redraw = shared.clone();
     crate::icons::start(move || redraw.redraw());
     let redraw = shared.clone();
-    crate::wallpaper::start(move || redraw.redraw());
+    crate::wallpaper::start(crate::wallpaper::Source::of(&shared.settings()), move || redraw.redraw());
     strips::watch_hover(shared.clone());
     Application::new().run(move |cx: &mut App| {
         let Some(canvases) = open_canvases(cx, &shared, &engine) else {
@@ -247,6 +248,7 @@ pub fn run(shared: Shared, engine: EngineHandle, ui_rx: async_channel::Receiver<
                         }
                     }
                     UiEvent::OpenSettings => settings_window::open(cx, &shared, &engine),
+                    UiEvent::OpenManual => settings_window::open_manual(cx, &shared, &engine),
                     UiEvent::Quit => cx.quit(),
                     UiEvent::Screen | UiEvent::TabsMoved => {}
                     UiEvent::Update => crate::tray::show_update(),

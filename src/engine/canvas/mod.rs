@@ -593,6 +593,11 @@ impl Canvas {
 
     // ---- shortcuts -------------------------------------------------------------
 
+    /// Passes an event to the UI thread (e.g. to open a window there).
+    pub fn emit(&self, event: crate::shared::UiEvent) {
+        self.shared.emit(event);
+    }
+
     /// Registers the shortcuts from settings if they changed, and turns the
     /// Alt+Tab switcher on or off.
     pub fn apply_keys(&mut self) {
@@ -611,6 +616,7 @@ impl Canvas {
         let bound = [&cfg.key_overview, &cfg.key_find, &cfg.key_tidy, &cfg.key_quit]
             .into_iter()
             .chain([&cfg.key_next_tab, &cfg.key_prev_tab, &cfg.key_tab_n])
+            .chain([&cfg.key_settings, &cfg.key_manual])
             .map(|k| k.as_str())
             .collect::<Vec<_>>()
             .join("\n");

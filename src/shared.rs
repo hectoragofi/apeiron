@@ -267,6 +267,8 @@ pub enum UiEvent {
     /// A tab group's shown window moved: its tab bar follows at once.
     TabsMoved,
     Quit,
+    /// The settings window, on its How to use page.
+    OpenManual,
 }
 
 /// A queued `Redraw` that no frame has picked up after this long is sent

@@ -91,6 +91,7 @@ impl Render for CanvasView {
         self.shared.frame_drawn();
         // A cheap clone; the engine can publish again while this frame builds.
         let snap = self.shared.snap();
+        crate::wallpaper::follow(crate::wallpaper::Source::of(&settings));
         self.forget_old_wallpaper(window);
         let live: Vec<&WinInfo> =
             snap.windows.iter().chain(&snap.minimized).chain(&snap.away).chain(snap.tabs.iter().flat_map(|t| &t.tabs)).collect();
@@ -98,18 +99,11 @@ impl Render for CanvasView {
         let atlas = if self.role == Role::Overlay { crate::icons::Atlas::Overlay } else { crate::icons::Atlas::Desktop };
         crate::icons::free_gone(atlas, window);
 
-        let (backdrop_snap, backdrop_settings) = (snap.clone(), settings.clone());
         let mut root = div()
             .size_full()
             .relative()
             .bg(theme::color(theme::BG))
-            .child(
-                canvas(|_, _, _| (), move |bounds, _, window, _| {
-                    backdrop::paint(bounds, window, &backdrop_snap, &backdrop_settings, scale)
-                })
-                .absolute()
-                .size_full(),
-            );
+            .child(backdrop::element(&snap, &settings, scale));
 
         // On the desktop too: a mouse wheel zooms out into the canvas, a
         // touchpad scroll pans it.
@@ -231,7 +225,7 @@ impl CanvasView {
         };
         if !same {
             if let Some(old) = self.wallpaper.take() {
-                for quad in &old.quads {
+                for quad in old.quads.iter().chain(&old.blurred) {
                     let _ = window.drop_image(quad.clone());
                 }
             }

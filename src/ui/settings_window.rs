@@ -1,8 +1,14 @@
 //! The settings window, opened from the tray: a sidebar of pages (General,
-//! Touchpad, Keyboard, Canvas, Smart camera, About), each a few labelled
-//! groups of controls that apply the moment they change. Only one window is
-//! ever open.
+//! Touchpad, Keyboard, Canvas, Background, Smart camera, How to use,
+//! About), each a few labelled groups of controls that apply the moment
+//! they change. Only one window is ever open.
 
+mod background;
+mod help;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
@@ -15,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, Sho
 
 use super::theme;
 use crate::hotkey;
-use crate::settings::{self, Background, GestureAction, Limits, Settings};
+use crate::settings::{self, GestureAction, Limits, Settings};
 use crate::shared::{Command, EngineHandle, Shared};
 
 const SIDEBAR: u32 = 0x16171b;
@@ -31,8 +37,24 @@ struct Open(WindowHandle<SettingsView>);
 impl Global for Open {}
 
 pub fn open(cx: &mut App, shared: &Shared, engine: &EngineHandle) {
+    open_on(cx, shared, engine, None);
+}
+
+/// The settings window on its How to use page.
+pub fn open_manual(cx: &mut App, shared: &Shared, engine: &EngineHandle) {
+    open_on(cx, shared, engine, Some(Page::Manual));
+}
+
+/// Opens the window (or brings the open one to the front), on `page` if given.
+fn open_on(cx: &mut App, shared: &Shared, engine: &EngineHandle, page: Option<Page>) {
     if let Some(&Open(handle)) = cx.try_global::<Open>() {
-        if handle.update(cx, |_, window, _| bring_to_front(window)).is_ok() {
+        let shown = handle.update(cx, |view, window, cx| {
+            bring_to_front(window);
+            if let Some(page) = page {
+                view.go(page, cx);
+            }
+        });
+        if shown.is_ok() {
             return;
         }
     }
@@ -48,11 +70,12 @@ pub fn open(cx: &mut App, shared: &Shared, engine: &EngineHandle) {
             shared,
             engine,
             focus: cx.focus_handle(),
-            page: preview_page(),
+            page: page.unwrap_or_else(preview_page),
             picking: None,
             recording: None,
             record_hint: false,
             layout_reset: false,
+            thumbs: HashMap::new(),
         });
         window.focus(&view.read(cx).focus);
         view
@@ -115,11 +138,22 @@ enum Page {
     Canvas,
     Camera,
     About,
+    Background,
+    Manual,
 }
 
 impl Page {
-    const ALL: [Page; 7] =
-        [Page::General, Page::Touchpad, Page::Mouse, Page::Keyboard, Page::Canvas, Page::Camera, Page::About];
+    const ALL: [Page; 9] = [
+        Page::General,
+        Page::Touchpad,
+        Page::Mouse,
+        Page::Keyboard,
+        Page::Canvas,
+        Page::Background,
+        Page::Camera,
+        Page::Manual,
+        Page::About,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -130,6 +164,8 @@ impl Page {
             Page::Canvas => "Canvas",
             Page::Camera => "Smart camera",
             Page::About => "About",
+            Page::Background => "Background",
+            Page::Manual => "How to use",
         }
     }
 
@@ -142,6 +178,8 @@ impl Page {
             Page::Canvas => "\u{E8B9}",
             Page::Camera => "\u{E71E}",
             Page::About => "\u{E946}",
+            Page::Background => "\u{E771}",
+            Page::Manual => "\u{E897}",
         }
     }
 
@@ -151,9 +189,11 @@ impl Page {
             Page::Touchpad => "How the canvas moves under your fingers, and what extra gestures do.",
             Page::Mouse => "Middle-drag to pan, and what the buttons and screen corners do.",
             Page::Keyboard => "Global shortcuts and the Alt+Tab window switcher.",
-            Page::Canvas => "What the canvas looks like and how windows are arranged on it.",
+            Page::Canvas => "What the canvas shows and how windows are arranged on it.",
             Page::Camera => "Small helpers that tidy up where the camera and windows come to rest.",
             Page::About => "",
+            Page::Background => "What's behind your windows, and how it softens as you zoom out.",
+            Page::Manual => "Everything Apeiron does, at a glance.",
         }
     }
 }
@@ -168,10 +208,22 @@ enum Key {
     NextTab,
     PrevTab,
     TabN,
+    Settings,
+    Manual,
 }
 
 impl Key {
-    const ALL: [Key; 7] = [Key::Overview, Key::Find, Key::Tidy, Key::Quit, Key::NextTab, Key::PrevTab, Key::TabN];
+    const ALL: [Key; 9] = [
+        Key::Overview,
+        Key::Find,
+        Key::Tidy,
+        Key::Quit,
+        Key::NextTab,
+        Key::PrevTab,
+        Key::TabN,
+        Key::Settings,
+        Key::Manual,
+    ];
 
     fn field(self) -> fn(&mut Settings) -> &mut String {
         match self {
@@ -182,6 +234,8 @@ impl Key {
             Key::NextTab => |s| &mut s.key_next_tab,
             Key::PrevTab => |s| &mut s.key_prev_tab,
             Key::TabN => |s| &mut s.key_tab_n,
+            Key::Settings => |s| &mut s.key_settings,
+            Key::Manual => |s| &mut s.key_manual,
         }
     }
 
@@ -199,6 +253,8 @@ impl Key {
             Key::NextTab => "key_next_tab",
             Key::PrevTab => "key_prev_tab",
             Key::TabN => "key_tab_n",
+            Key::Settings => "key_settings",
+            Key::Manual => "key_manual",
         }
     }
 
@@ -211,6 +267,8 @@ impl Key {
             Key::NextTab => "Next tab",
             Key::PrevTab => "Previous tab",
             Key::TabN => "Go to tab 1 to 9",
+            Key::Settings => "Settings",
+            Key::Manual => "How to use",
         }
     }
 
@@ -223,6 +281,8 @@ impl Key {
             Key::NextTab => "In the tab group in front, wrapping around.",
             Key::PrevTab => "In the tab group in front, wrapping around.",
             Key::TabN => "These keys with 1 to 9 pick that tab in the group in front; 9 is the last.",
+            Key::Settings => "Opens this window.",
+            Key::Manual => "Opens the How to use page: every gesture and key.",
         }
     }
 
@@ -251,6 +311,16 @@ struct SettingsView {
     record_hint: bool,
     /// "Reset saved layout" was pressed while this window was open.
     layout_reset: bool,
+    /// Small previews of background pictures, made off the UI thread.
+    thumbs: HashMap<PathBuf, Thumb>,
+}
+
+/// A background picture's preview.
+enum Thumb {
+    Loading,
+    Ready(Arc<RenderImage>),
+    /// The file couldn't be read as a picture.
+    Failed,
 }
 
 impl Drop for SettingsView {
@@ -276,6 +346,7 @@ impl SettingsView {
             return;
         }
         after.save();
+        crate::wallpaper::follow(crate::wallpaper::Source::of(&after));
         if before.autostart != after.autostart {
             crate::autostart::sync(&after);
         }
@@ -550,36 +621,6 @@ impl SettingsView {
         div().flex().flex_col().child(head).when(open, |d| {
             d.child(div().flex().flex_wrap().gap(px(6.)).px(px(16.)).pb(px(14.)).pl(px(60.)).children(choices))
         })
-    }
-
-    /// A segmented control picking the canvas background.
-    fn background(&self, value: Background, cx: &mut Context<Self>) -> Div {
-        let options = [("Wallpaper", Background::Wallpaper), ("Dot grid", Background::DotGrid)];
-        let segments = options.into_iter().enumerate().map(|(i, (name, option))| {
-            let on = option == value;
-            div()
-                .id(("background", i))
-                .px(px(12.))
-                .py(px(5.))
-                .rounded(px(6.))
-                .when(on, |d| d.bg(theme::color(theme::ACCENT)).text_color(theme::color(0xffffff)))
-                .when(!on, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(theme::color(CONTROL_HOVER))).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| this.apply(cx, |s| s.background = option),
-                    ))
-                })
-                .child(name)
-        });
-        row("Background", "Your wallpaper as one endless scene, or a calm dot grid.").child(
-            div()
-                .flex_none()
-                .flex()
-                .p(px(3.))
-                .gap(px(2.))
-                .rounded(px(8.))
-                .bg(theme::color(CONTROL))
-                .children(segments),
-        )
     }
 
     /// A shortcut: its key caps in a button that records new ones.
@@ -873,24 +914,10 @@ impl SettingsView {
     }
 
     fn canvas(&mut self, s: &Settings, cx: &mut Context<Self>) -> Vec<Div> {
-        let backdrop = match s.background {
-            Background::Wallpaper => self.stepper(
-                "parallax",
-                "Wallpaper depth",
-                "How far the wallpaper drifts as you pan: lower feels further away.",
-                s.parallax,
-                settings::PARALLAX,
-                |v| if v <= 0.0 { "Still".into() } else { format!("{:.0}%", v * 100.0) },
-                |s| &mut s.parallax,
-                cx,
-            ),
-            Background::DotGrid => self.toggle("grid", "Dots", "", s.show_grid, |s| &mut s.show_grid, cx),
-        };
         vec![
             section("Look"),
+            note("The background, its blur and its dim have a page of their own: Background."),
             card(vec![
-                self.background(s.background, cx),
-                backdrop,
                 self.toggle(
                     "labels",
                     "Window labels",
@@ -1152,6 +1179,8 @@ impl Render for SettingsView {
             Page::Canvas => self.canvas(&s, cx),
             Page::Camera => self.camera(&s, cx),
             Page::About => self.about(cx),
+            Page::Background => self.background_page(&s, cx),
+            Page::Manual => self.manual(&s),
         };
         let header = (page != Page::About).then(|| {
             div()

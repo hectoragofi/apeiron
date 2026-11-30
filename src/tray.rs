@@ -16,6 +16,7 @@ const ID_OVERVIEW: &str = "overview";
 const ID_FIND: &str = "find";
 const ID_TIDY: &str = "tidy";
 const ID_SETTINGS: &str = "settings";
+const ID_MANUAL: &str = "manual";
 const ID_PAUSE: &str = "pause";
 const ID_UPDATE: &str = "update";
 const ID_QUIT: &str = "quit";
@@ -60,6 +61,7 @@ pub fn create(shared: &Shared, engine: &EngineHandle) -> Option<Tray> {
         &keyed[2],
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id(ID_SETTINGS, "Settings…", true, None),
+        &MenuItem::with_id(ID_MANUAL, "How to use", true, None),
         &pause,
         &update,
         &PredefinedMenuItem::separator(),
@@ -84,6 +86,7 @@ pub fn create(shared: &Shared, engine: &EngineHandle) -> Option<Tray> {
         ID_FIND => engine.send(Command::OpenSearch),
         ID_TIDY => engine.send(Command::Tidy),
         ID_SETTINGS => shared.emit(UiEvent::OpenSettings),
+        ID_MANUAL => shared.emit(UiEvent::OpenManual),
         ID_PAUSE => toggle_pause(&engine),
         ID_UPDATE => match crate::update::status() {
             crate::update::Status::Ready(_) => {
