@@ -183,7 +183,7 @@ pub const PIP_BACK: u8 = 1;
 pub const PIP_CLOSE: u8 = 2;
 
 /// A window in picture in picture.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PipSnap {
     /// Its spot on the canvas (`x`, `y`, `w`, `h` are the visible frame
     /// there), where it goes back to.

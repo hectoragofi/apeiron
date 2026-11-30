@@ -883,6 +883,9 @@ fn create_tile((x, y, w, h): (i32, i32, i32, i32), cap: bool) -> Option<HWND> {
     }
 }
 
+/// Not in the `windows` features this crate uses.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
 /// Tiles (and the cover pixel) live on the engine thread; their mouse goes
 /// straight to the canvas.
 unsafe extern "system" fn tile_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
