@@ -940,6 +940,7 @@ impl Canvas {
     /// Place the real windows, then hide the overlay once they've had a
     /// moment to get there.
     pub(super) fn commit(&mut self, focus: Option<HWND>) {
+        self.finish_pushes();
         self.peek = None;
         self.end_live();
         self.zoom = 1.0;

@@ -1,6 +1,7 @@
 //! The smart camera: where a pan, flick or pinch comes to rest so it frames
-//! windows rather than stopping anywhere, and the edge snapping for windows
-//! being dragged. Pure geometry on canvas rects `(x, y, w, h)`.
+//! windows rather than stopping anywhere, and the edge snapping, grid and
+//! pushing aside for windows being dragged. Pure geometry on canvas rects
+//! `(x, y, w, h)`.
 
 pub type Rect = (f64, f64, f64, f64);
 
@@ -215,6 +216,66 @@ pub fn align(r: Rect, others: &[Rect], gap: f64, reach: f64) -> ((f64, f64), Vec
     ((dx, dy), guides)
 }
 
+/// Windows overlapping by no more than this (canvas px) only touch.
+const TOUCH: f64 = 2.0;
+/// Pushes ripple through at most this many windows.
+const PUSH_ROUNDS: usize = 24;
+
+/// Pushes rects out of each other's way, `gap` apart. Pinned rects (the ones
+/// being dragged) never move; a rect they overlap goes out the short way,
+/// along one axis only so it keeps its line on the other, and shoves the
+/// ones behind it in turn. Skipped rects (stacked on purpose) are left
+/// alone, and overlaps nothing pinned caused stay. Returns which moved.
+pub fn separate(r: &mut [Rect], pinned: &[bool], skip: &[bool], gap: f64) -> Vec<bool> {
+    let n = r.len();
+    // How far each rect is down the chain of pushes from a pinned one: a
+    // nearer one pushes a farther one, never the other way.
+    let mut rank: Vec<usize> = (0..n).map(|i| if pinned[i] { 0 } else { usize::MAX }).collect();
+    let mut moved = vec![false; n];
+    for _ in 0..PUSH_ROUNDS {
+        let mut any = false;
+        for a in 0..n {
+            for b in a + 1..n {
+                if skip[a] || skip[b] || rank[a] == rank[b] && (rank[a] == 0 || rank[a] == usize::MAX) {
+                    continue;
+                }
+                let (ra, rb) = (r[a], r[b]);
+                let ox = (ra.0 + ra.2).min(rb.0 + rb.2) - ra.0.max(rb.0);
+                let oy = (ra.1 + ra.3).min(rb.1 + rb.3) - ra.1.max(rb.1);
+                if ox <= TOUCH || oy <= TOUCH {
+                    continue;
+                }
+                let (keep, push) = if rank[b] < rank[a] { (b, a) } else { (a, b) };
+                let (k, p) = (r[keep], r[push]);
+                // Out the side its centre is nearer, whichever way is shorter.
+                let right = p.0 + p.2 / 2.0 >= k.0 + k.2 / 2.0;
+                let down = p.1 + p.3 / 2.0 >= k.1 + k.3 / 2.0;
+                let nx = if right { k.0 + k.2 + gap } else { k.0 - gap - p.2 };
+                let ny = if down { k.1 + k.3 + gap } else { k.1 - gap - p.3 };
+                if (nx - p.0).abs() <= (ny - p.1).abs() {
+                    r[push].0 = nx;
+                } else {
+                    r[push].1 = ny;
+                }
+                rank[push] = rank[push].min(rank[keep].saturating_add(1));
+                moved[push] = true;
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    moved
+}
+
+/// How far to move `r` to put its top-left corner on the nearest point of
+/// a grid `step` apart, along the axes that are free (x, y).
+pub fn to_grid(r: Rect, step: f64, (fx, fy): (bool, bool)) -> (f64, f64) {
+    let off = |v: f64| (v / step).round() * step - v;
+    (if fx { off(r.0) } else { 0.0 }, if fy { off(r.1) } else { 0.0 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +349,70 @@ mod tests {
         let ((dx, dy), guides) = align((6.0, 3.0, 200.0, 200.0), &[other], 40.0, 10.0);
         assert_eq!((dx, dy), (0.0, 0.0));
         assert!(guides.is_empty());
+    }
+
+    /// No two rects overlap by more than a touch.
+    fn clear(r: &[Rect]) -> bool {
+        (0..r.len()).all(|a| {
+            (a + 1..r.len()).all(|b| {
+                let (ra, rb) = (r[a], r[b]);
+                let ox = (ra.0 + ra.2).min(rb.0 + rb.2) - ra.0.max(rb.0);
+                let oy = (ra.1 + ra.3).min(rb.1 + rb.3) - ra.1.max(rb.1);
+                ox <= TOUCH || oy <= TOUCH
+            })
+        })
+    }
+
+    #[test]
+    fn a_dragged_window_shoves_its_neighbour_the_short_way() {
+        let mut r = [(0.0, 0.0, 100.0, 100.0), (80.0, 10.0, 100.0, 100.0)];
+        let moved = separate(&mut r, &[true, false], &[false, false], 10.0);
+        assert_eq!(moved, [false, true]);
+        assert_eq!(r[1], (110.0, 10.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn pushes_chain_and_leave_unrelated_overlaps() {
+        // 0 pushes 1 into 2; 3 and 4 overlap but nobody touched them.
+        let mut r = [
+            (0.0, 0.0, 100.0, 100.0),
+            (90.0, 0.0, 100.0, 100.0),
+            (200.0, 0.0, 100.0, 100.0),
+            (0.0, 500.0, 100.0, 100.0),
+            (50.0, 500.0, 100.0, 100.0),
+        ];
+        let moved = separate(&mut r, &[true, false, false, false, false], &[false; 5], 10.0);
+        assert_eq!(moved, [false, true, true, false, false]);
+        assert!(clear(&r[..3]));
+        assert_eq!(r[0], (0.0, 0.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn pinned_and_skipped_windows_never_move() {
+        let mut r = [(0.0, 0.0, 100.0, 100.0), (50.0, 0.0, 100.0, 100.0), (0.0, 0.0, 1920.0, 1080.0)];
+        let moved = separate(&mut r, &[true, true, false], &[false, false, true], 10.0);
+        assert_eq!(moved, [false; 3]);
+    }
+
+    #[test]
+    fn touching_windows_stay() {
+        let mut r = [(0.0, 0.0, 100.0, 100.0), (99.0, 0.0, 100.0, 100.0)];
+        assert_eq!(separate(&mut r, &[true, false], &[false; 2], 10.0), [false, false]);
+    }
+
+    #[test]
+    fn a_crowd_comes_apart() {
+        let mut r: Vec<_> = (0..12).map(|i| (i as f64 * 37.0 % 300.0, i as f64 * 53.0 % 200.0, 400.0, 300.0)).collect();
+        let mut pinned = vec![false; 12];
+        pinned[5] = true;
+        separate(&mut r, &pinned, &[false; 12], 20.0);
+        assert!(clear(&r));
+    }
+
+    #[test]
+    fn grid_takes_the_nearest_point_on_free_axes() {
+        assert_eq!(to_grid((50.0, 70.0, 300.0, 200.0), 48.0, (true, true)), (-2.0, 26.0));
+        assert_eq!(to_grid((50.0, 70.0, 300.0, 200.0), 48.0, (false, true)), (0.0, 26.0));
+        assert_eq!(to_grid((-50.0, 96.0, 300.0, 200.0), 48.0, (true, true)), (2.0, 0.0));
     }
 }

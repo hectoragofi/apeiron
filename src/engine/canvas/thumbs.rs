@@ -71,6 +71,9 @@ impl Canvas {
         self.refresh_since = None;
         self.sync(true);
         self.origin = (self.cam_x, self.cam_y);
+        // Leaving the overview steps back into the window it came up over.
+        let front = unsafe { GetForegroundWindow() };
+        self.entered = self.index(front.0 as isize).map(|_| front);
         self.shown = true;
         self.fresh = true;
         // Publish before the overlay appears so its first frame is current.

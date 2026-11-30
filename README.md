@@ -18,19 +18,25 @@
 
 ---
 
-*Apeiron* is Greek for "the boundless". Your screen becomes a window onto an endless plane. Lay apps out side by side, glide between them with three fingers, zoom out to see everything at once.
+*Apeiron* is Greek for "the boundless". Your screen becomes a window onto an endless plane. Lay apps out side by side, glide between them with two or four fingers, zoom out to see everything at once.
 
 ## Gestures
 
 | | |
 |---|---|
-| **Three-finger drag** | Pan, over any app |
-| **Three-finger pinch** | Zoom around the cursor |
-| **Two-finger scroll / pinch** | Pan / zoom on empty canvas |
-| **Click a window** (zoomed out) | Fly to it |
-| **Drag a window** (zoomed out) | Move it on the canvas; edges snap to neighbours (hold `Alt` to drag freely) |
+| **Two-finger scroll** | Pan, over the desktop and anywhere in the overview (over a window at 1:1 the app scrolls) |
+| **Pinch** | Zoom around the cursor; pinch in over a window to step into it, pinch out over one to see the canvas |
+| **Four-finger drag** | Pan from anywhere, even over a window |
+| **Four-finger tap** | Overview; tap again to step back into the window you came from |
+| **Four-finger spread** (thumb and three fingers apart) | Show Desktop |
+| **Click a window** (zoomed out) | Step into it where it is |
+| **Double-click a window** (zoomed out) | Bring it to the middle, then step in |
+| **Enter** (zoomed out, over a window) | Step into it |
+| **Drag a window** (zoomed out) | Move it on the canvas; edges snap to neighbours and settle on the dot grid (hold `Alt` to drag freely). Turn on **Settings › Smart camera › Windows push each other** to have it shove the others aside |
 | **Hover a window** (zoomed out) | Type into it without leaving the overview |
 | **Esc** (zoomed out) | Back to where you started |
+
+The older three-finger scheme (three fingers pan and pinch from anywhere, four-finger swipes do what you set) is still there: **Settings › Touchpad › Style › Classic**.
 
 ## Mouse
 
@@ -76,9 +82,8 @@ cargo build --release
 target\release\apeiron.exe
 ```
 
-Then turn off Windows' own three-finger gestures:
-**Settings › Bluetooth & devices › Touchpad › Three-finger gestures › Nothing**.
-Four-finger gestures stay with Windows, so desktop switching still works.
+Then hand the four-finger gestures to Apeiron:
+**Settings › Bluetooth & devices › Touchpad › Four-finger gestures › Nothing** (and the same for three-finger gestures if you keep **Three fingers anywhere** on, or use the Classic scheme).
 
 ## Safe by design
 

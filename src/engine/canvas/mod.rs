@@ -33,19 +33,21 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_DELETE, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_DELETE, VK_ESCAPE, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::ticker::{Pacer, Ticker};
 use super::trace::FrameTrace;
-use super::{keys, mouse, snap, wins, HOTKEY_DELETE, HOTKEY_ESC};
+use super::{keys, mouse, snap, wins, HOTKEY_DELETE, HOTKEY_ENTER, HOTKEY_ESC};
 use crate::layout::{Layout, WinKey};
 use crate::settings::Settings;
 use crate::shared::{Command, MenuSnap, Mode, SearchState, Shared, Snapshot, WinInfo};
 
 use camera::Anim;
 use gesture::Gesture;
-use input::{Drag, Marquee, Swipe4};
+use input::{Drag, Marquee, Swipe4, Touch};
 use menu::MenuAction;
 use resize::Resizing;
 use search::Switch;
@@ -95,8 +97,9 @@ const RESIZE_TAIL: Duration = Duration::from_millis(400);
 /// Smallest a window gets by dragging its edges.
 const MIN_W: f64 = 240.0;
 const MIN_H: f64 = 160.0;
-/// A tap: fingers down and up this fast, moving this little (px).
-const TAP_TIME: Duration = Duration::from_millis(250);
+/// A tap: fingers down and up this fast (from the first landing to the
+/// first lift), moving this little (px).
+const TAP_TIME: Duration = Duration::from_millis(300);
 const TAP_SLOP: f64 = 14.0;
 /// While moving, a newly opened window joins the canvas this soon.
 const ADOPT_DELAY_MS: u32 = 60;
@@ -287,9 +290,8 @@ pub struct Canvas {
     /// The open right-click menu: what each item does, and what's shown.
     menu: Option<(Vec<Option<MenuAction>>, MenuSnap)>,
     menu_id: u64,
-    /// Three fingers down: when, where, and how far they've wandered (a
-    /// three-finger tap if they lift quickly having barely moved).
-    tap3: Option<(Instant, (f64, f64), f64)>,
+    /// Fingers that may yet turn out to be a tap.
+    taps: gesture::Taps,
     /// Windows we last placed somewhere the user couldn't reach, mirrored to
     /// disk for the watchdog and the rescue CLI.
     parked: HashSet<isize>,
@@ -351,6 +353,24 @@ pub struct Canvas {
     ipc_flags: (bool, bool),
     /// Times motion has come to rest (published as `Snapshot::settles`).
     ipc_settles: u64,
+
+    // ---- canvas touchpad model, step-in clicks, pushing aside ---------------
+    /// What the fingers on the pad now are, until every one lifts.
+    touch: Touch,
+    /// The window the overview was opened from, to step back into.
+    entered: Option<HWND>,
+    /// The last click on a window in the overview: (window, when, where),
+    /// so a second one can make it a double-click.
+    last_click: Option<(isize, Instant, (f64, f64))>,
+    /// Windows a drag pushed aside, easing to these canvas spots, and when
+    /// they last took a step.
+    pushes: Vec<(isize, (f64, f64))>,
+    push_step: Option<Instant>,
+    /// Windows already under the dragged ones when the drag began: stacked
+    /// on purpose, so never pushed.
+    push_skip: Vec<isize>,
+    /// Enter is registered (over a window in the overview: step into it).
+    enter_registered: bool,
 }
 
 impl Canvas {
@@ -419,7 +439,7 @@ impl Canvas {
             refresh_since: None,
             menu: None,
             menu_id: 0,
-            tap3: None,
+            taps: gesture::Taps::default(),
             parked: HashSet::new(),
             last_touch: None,
             wheel_burst: None,
@@ -435,6 +455,13 @@ impl Canvas {
             ipc_back: None,
             ipc_flags: (false, false),
             ipc_settles: 0,
+            touch: Touch::default(),
+            entered: None,
+            last_click: None,
+            pushes: Vec::new(),
+            push_step: None,
+            push_skip: Vec::new(),
+            enter_registered: false,
         }
     }
 
@@ -638,6 +665,24 @@ impl Canvas {
         self.sync_delete_key();
     }
 
+    /// Enter steps into the window under the pointer in the overview; it's
+    /// only claimed while there is one, so a search or menu keeps its own.
+    fn sync_enter_key(&mut self) {
+        let want = self.esc_registered && self.overview && self.hovered.is_some() && self.search.is_none() && self.menu.is_none();
+        if want == self.enter_registered {
+            return;
+        }
+        unsafe {
+            if want {
+                self.enter_registered =
+                    RegisterHotKey(Some(self.hwnd), HOTKEY_ENTER, MOD_NOREPEAT, VK_RETURN.0 as u32).is_ok();
+            } else {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ENTER);
+                self.enter_registered = false;
+            }
+        }
+    }
+
     /// Delete goes with Esc, except while hovering hands the keyboard to
     /// windows: then only a selection claims it, so a Delete typed into a
     /// window reaches it instead of closing it.
@@ -665,6 +710,7 @@ impl Canvas {
             self.esc_registered = false;
         }
         self.sync_delete_key();
+        self.sync_enter_key();
     }
 
     fn cursor_on_canvas(&self) -> bool {
@@ -758,6 +804,7 @@ impl Canvas {
     fn publish(&mut self) {
         self.dirty = false;
         self.sync_delete_key();
+        self.sync_enter_key();
         self.arm_launcher();
         self.refresh_tab_spots();
         self.note_tab_changes();

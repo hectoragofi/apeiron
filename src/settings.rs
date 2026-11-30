@@ -109,6 +109,18 @@ pub struct Settings {
     pub corner_tr: GestureAction,
     pub corner_bl: GestureAction,
     pub corner_br: GestureAction,
+
+    // ---- canvas touchpad model (gestures v2) ----------------------------------
+    /// Which touchpad scheme drives the canvas: two-finger pan and pinch with
+    /// four-finger drag, tap and spread, or the older three-finger one.
+    pub gesture_style: GestureStyle,
+    /// While a window is dragged on the canvas, the windows it runs into
+    /// slide out of its way.
+    pub push_aside: bool,
+    /// False only in files written before the canvas touchpad model; those
+    /// are brought over once on load (see `migrate_gestures`).
+    #[serde(default)]
+    pub gestures_v2: bool,
 }
 
 /// What a custom gesture does.
@@ -185,7 +197,9 @@ impl Default for Settings {
             three_tap: GestureAction::Nothing,
             hover_focus: true,
             peek: true,
-            live_windows: true,
+            // Off: in the overview a click steps into a window, which a live
+            // window would take for itself.
+            live_windows: false,
             canvas: true,
             tabs_by_title_bar: true,
             search_apps: true,
@@ -216,6 +230,9 @@ impl Default for Settings {
             corner_tr: GestureAction::Nothing,
             corner_bl: GestureAction::Nothing,
             corner_br: GestureAction::Nothing,
+            gesture_style: GestureStyle::Canvas,
+            push_aside: false,
+            gestures_v2: true,
         }
     }
 }
@@ -229,6 +246,20 @@ pub enum Background {
     #[default]
     Wallpaper,
     DotGrid,
+}
+
+/// Which touchpad scheme drives the canvas.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureStyle {
+    /// Two fingers scroll and pinch the canvas (over a window at 1:1 they
+    /// stay the app's, except a pinch out); four fingers drag it from
+    /// anywhere, a four-finger tap is the overview, a spread Show Desktop.
+    #[default]
+    Canvas,
+    /// Three fingers pan and pinch from anywhere, two only over the canvas;
+    /// four-finger swipes and taps do what they're set to.
+    Classic,
 }
 
 /// The range a numeric setting may take and how far one stepper click moves it.
@@ -320,7 +351,17 @@ impl Settings {
     /// Unreadable files fall back to the defaults; out-of-range values are
     /// pulled back into range.
     pub fn from_json(s: &str) -> Settings {
-        serde_json::from_str::<Settings>(s).map(Settings::sanitized).unwrap_or_default()
+        serde_json::from_str::<Settings>(s).map(Settings::migrate_gestures).map(Settings::sanitized).unwrap_or_default()
+    }
+
+    /// Settings from before the canvas touchpad model: a click in the
+    /// overview now steps into the window, so live windows (which would take
+    /// that click) go off; the style is the new default, Canvas.
+    fn migrate_gestures(self) -> Settings {
+        if self.gestures_v2 {
+            return self;
+        }
+        Settings { gestures_v2: true, gesture_style: GestureStyle::Canvas, live_windows: false, ..self }
     }
 
     pub fn to_json(&self) -> String {
@@ -406,6 +447,9 @@ mod tests {
             corner_tr: GestureAction::Nothing,
             corner_bl: GestureAction::TaskView,
             corner_br: GestureAction::ShowDesktop,
+            gesture_style: GestureStyle::Classic,
+            push_aside: true,
+            gestures_v2: true,
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&Settings::default().to_json()), Settings::default());
@@ -422,6 +466,16 @@ mod tests {
         assert_eq!(Settings::from_json("not json"), Settings::default());
         let s = Settings::from_json(r#"{ "pan_speed": -4, "flick": 9, "gap": 1e9, "parallax": 3 }"#);
         assert_eq!((s.pan_speed, s.flick, s.gap, s.parallax), (PAN_SPEED.min, FLICK.max, GAP.max, PARALLAX.max));
+    }
+
+    #[test]
+    fn old_files_move_to_the_canvas_model_once() {
+        let old = Settings::from_json(r#"{ "live_windows": true, "three_finger": true }"#);
+        assert_eq!((old.gesture_style, old.live_windows, old.gestures_v2), (GestureStyle::Canvas, false, true));
+        assert!(old.three_finger);
+        // Once migrated, choices stick.
+        let now = Settings::from_json(r#"{ "gestures_v2": true, "live_windows": true, "gesture_style": "classic" }"#);
+        assert_eq!((now.gesture_style, now.live_windows), (GestureStyle::Classic, true));
     }
 
     #[test]
