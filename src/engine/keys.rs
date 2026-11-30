@@ -480,7 +480,7 @@ mod tests {
 
     #[test]
     fn slot_keys_in_the_overview() {
-        let saved = 1 << 2 | 1 << 9;
+        let saved = (1 << 2) | (1 << 9);
         assert_eq!(slot_for_key('S' as u32, true, false, saved), Some(0));
         assert_eq!(slot_for_key('S' as u32, true, true, saved), None);
         assert_eq!(slot_for_key('S' as u32, false, false, saved), None);

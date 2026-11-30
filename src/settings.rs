@@ -610,7 +610,7 @@ mod tests {
     fn default_keys_never_clash() {
         let s = Settings::default();
         let mut keys: Vec<String> = Place::ALL.iter().map(|&p| s.key_place(p).clone()).collect();
-        keys.extend([&s.key_overview, &s.key_find, &s.key_tidy, &s.key_quit, &s.key_next_tab, &s.key_prev_tab, &s.key_layout_save].map(|k| k.clone()));
+        keys.extend([&s.key_overview, &s.key_find, &s.key_tidy, &s.key_quit, &s.key_next_tab, &s.key_prev_tab, &s.key_layout_save].into_iter().cloned());
         keys.extend((1..=9).map(|n| crate::hotkey::with_key(&s.key_tab_n, &n.to_string())));
         keys.extend((1..=9).map(|n| crate::hotkey::with_key(&s.key_layout_n, &n.to_string())));
         let n = keys.len();

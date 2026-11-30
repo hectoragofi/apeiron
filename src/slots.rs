@@ -163,7 +163,7 @@ impl Slots {
 
     /// Bit `n` set for each slot `n` that's saved.
     pub fn mask(&self) -> u16 {
-        self.slots.iter().fold(0, |m, s| m | 1 << s.n)
+        self.slots.iter().fold(0, |m, s| m | (1 << s.n))
     }
 }
 

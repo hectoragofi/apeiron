@@ -101,7 +101,7 @@ fn cmdline(proc: HANDLE) -> String {
     #[repr(C)]
     struct UnicodeString {
         len: u16,
-        max: u16,
+        _max: u16,
         buf: *const u16,
     }
     let us = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
