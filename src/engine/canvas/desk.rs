@@ -48,6 +48,12 @@ struct Press {
 struct Back {
     cam: (f64, f64, f64),
     overview: bool,
+    /// The 1:1 spot and window the overview (or the camera at 1:1) was on,
+    /// so leaving the overview after coming back still steps into the window
+    /// it was opened from, and a trip from 1:1 gives that window the keyboard
+    /// back.
+    origin: (f64, f64),
+    entered: Option<windows::Win32::Foundation::HWND>,
 }
 
 #[derive(Default)]
@@ -435,23 +441,31 @@ impl Canvas {
                 self.begin();
             }
             let (bx, by, bz) = back.cam;
+            // Still on the canvas (it may have closed meanwhile).
+            let entered = back.entered.filter(|h| self.index(h.0 as isize).is_some());
             if back.overview {
                 self.animate_to(bx, by, bz, false, None);
                 if !self.overview {
                     self.enter_overview();
                 }
+                // `begin` and the flight here moved these to the desktop.
+                self.origin = back.origin;
+                self.entered = entered;
             } else {
-                self.animate_to(bx, by, 1.0, true, None);
+                self.animate_to(bx, by, 1.0, true, entered);
             }
             return;
         }
-        self.desk.back = Some(Back { cam: heading, overview: self.overview });
+        let overview = self.overview;
         if !self.shown {
             self.begin();
         }
         if !self.shown {
             return;
         }
+        // After `begin`: from 1:1 these are where the camera and keyboard are
+        // now; from the overview, where it was opened.
+        self.desk.back = Some(Back { cam: heading, overview, origin: self.origin, entered: self.entered });
         self.search = None;
         self.minimized.clear();
         self.selected.clear();
@@ -489,6 +503,9 @@ impl Canvas {
     /// canvas has it, the overlay down, nothing left out of reach, and the
     /// system as it was.
     pub(super) fn all_back_on_screen(&mut self) -> usize {
+        // Picture in picture tiles go first: their windows back at their
+        // spots, placed with the rest.
+        self.release_pips();
         if self.shown {
             self.cancel_anim();
             self.drag = None;

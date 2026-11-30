@@ -1004,8 +1004,10 @@ impl Canvas {
     /// The exit path: back to zoom 1 at the origin with real windows placed,
     /// the layout saved, the overlay down, and nothing left out of reach.
     fn go_home(&mut self, wait: bool) {
-        // Tiles go first: their windows back at their spots, to be placed.
+        // Tiles go first: their windows back at their spots, to be placed;
+        // windows still easing out of a drag's way land where they're going.
         self.release_pips();
+        self.finish_pushes();
         if self.shown || self.zoom != 1.0 {
             (self.cam_x, self.cam_y) = self.origin;
             self.zoom = 1.0;

@@ -57,6 +57,19 @@ pub fn blur_mix(strength: f64, levels: usize) -> (usize, usize, f32) {
 }
 
 /// The black laid over the background at this zoom, 0 to 1.
+/// Whether the dot grid is on screen behind the windows: the dot grid
+/// background with its dots on, or a picture background whose picture isn't
+/// there (it falls back to the grid). Solid colours and gradients have none.
+/// Windows dropped on the canvas settle onto the grid only while it shows.
+pub fn grid_shown(settings: &Settings) -> bool {
+    settings.show_grid
+        && match settings.background {
+            Background::DotGrid => true,
+            Background::Wallpaper | Background::Image => wallpaper::current().is_none(),
+            Background::Solid | Background::Gradient => false,
+        }
+}
+
 pub fn dim_alpha(settings: &Settings, zoom: f64) -> f32 {
     (settings.bg_dim * zoom_amount(zoom)).clamp(0.0, 1.0) as f32
 }

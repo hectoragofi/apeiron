@@ -55,8 +55,15 @@ Middle click, the back/forward side buttons and the four screen corners can each
 | | |
 |---|---|
 | `Ctrl` `Alt` `Z` | Overview: fit everything, or zoom back in |
-| `Ctrl` `Alt` `F` | Find a window |
-| `Ctrl` `Alt` `T` | Tidy up |
+| `Ctrl` `Alt` `S` | Find a window |
+| `Ctrl` `Alt` `R` | Tidy up |
+| `Ctrl` `Alt` `←` `→` `↑` `↓` | Move & Resize the window in front: halves (press again for two thirds, then one third) |
+| `Ctrl` `Alt` `U` `I` `J` `K` | Quarters: top left, top right, bottom left, bottom right |
+| `Ctrl` `Alt` `D` `F` `G` / `E` `T` | Thirds: left, centre, right / two thirds: left, right |
+| `Ctrl` `Alt` `Enter` / `C` | Fill the screen / centre it |
+| `Ctrl` `Alt` `Shift` `S` | Save the layout into the next free slot (in the overview over empty canvas: `Ctrl` `S`) |
+| `Ctrl` `Alt` `Shift` `1`–`9` | Bring back layout 1 to 9 (in the overview over empty canvas: `1`–`9`) |
+| `Ctrl` `Alt` `PageDown` / `PageUp` | Next / previous tab; `Ctrl` `Alt` `1`–`9` picks tab N |
 | `Ctrl` `Alt` `,` | Settings |
 | `Ctrl` `Alt` `/` | How to use: every gesture and key, acted out |
 | `Ctrl` `Alt` `P` | Picture in Picture: the window in front shrinks into a live tile in a corner |

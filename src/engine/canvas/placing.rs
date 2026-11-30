@@ -31,6 +31,10 @@ impl Canvas {
         if fg.0.is_null() || wins::is_ours(fg) || !wins::is_app_window(fg) {
             return;
         }
+        // Parked in a picture in picture tile: it isn't on screen to place.
+        if self.is_pipped(fg.0 as isize) || self.is_pipped(wins::root_owner(fg).0 as isize) {
+            return;
+        }
         if !self.shown {
             self.place_now(fg, p);
             return;

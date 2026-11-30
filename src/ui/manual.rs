@@ -7,6 +7,7 @@
 //! Keys that live in settings are read from them, so a rebound shortcut
 //! shows as rebound. Fixed keys are written out as they're pressed.
 
+use crate::engine::placement::Place;
 use crate::settings::Settings;
 
 /// A touchpad gesture the manual acts out.
@@ -37,6 +38,9 @@ pub enum Keys {
     Setting(fn(&Settings) -> String),
     /// Fixed keys as written: caps split at `+` ("Ctrl+Alt+P", "Esc").
     Fixed(&'static str),
+    /// Several Move & Resize places from settings, drawn as one row of caps
+    /// ("Ctrl Alt \u{2190} \u{2192}") while they share their modifiers.
+    Places(&'static [Place]),
 }
 
 impl Keys {
@@ -45,6 +49,45 @@ impl Keys {
         match self {
             Keys::Setting(f) => crate::hotkey::caps(&f(s)),
             Keys::Fixed(k) => k.split('+').map(str::to_string).collect(),
+            Keys::Places(places) => group_caps(&places.iter().map(|&p| s.key_place(p).clone()).collect::<Vec<_>>()),
+        }
+    }
+}
+
+/// How a key reads on a shared cap: the arrows as arrows.
+fn key_name(k: &str) -> &str {
+    match k {
+        "Left" => "\u{2190}",
+        "Right" => "\u{2192}",
+        "Up" => "\u{2191}",
+        "Down" => "\u{2193}",
+        k => k,
+    }
+}
+
+/// Caps for several shortcuts: their shared modifiers, then the keys on one
+/// cap. Ones that don't share them (rebound) are listed in full, a "/"
+/// between; unset ones are left out.
+fn group_caps(combos: &[String]) -> Vec<String> {
+    let set: Vec<&String> = combos.iter().filter(|c| !c.is_empty()).collect();
+    let parts: Vec<(&str, &str)> = set.iter().filter_map(|c| c.rsplit_once('+')).collect();
+    match parts.first() {
+        None => Vec::new(),
+        Some(&(mods, _)) if parts.len() == set.len() && parts.iter().all(|&(m, _)| m == mods) => {
+            let keys: Vec<&str> = parts.iter().map(|&(_, k)| key_name(k)).collect();
+            let mut caps = crate::hotkey::caps(mods);
+            caps.push(keys.join(" "));
+            caps
+        }
+        Some(_) => {
+            let mut caps = Vec::new();
+            for (i, c) in set.iter().enumerate() {
+                if i > 0 {
+                    caps.push("/".into());
+                }
+                caps.extend(crate::hotkey::caps(c));
+            }
+            caps
         }
     }
 }
@@ -80,6 +123,10 @@ const fn keys(title: &'static str, k: &'static str) -> Entry {
     Entry { title, body: "", show: Show::Keys(Keys::Fixed(k)) }
 }
 
+const fn places(title: &'static str, p: &'static [Place]) -> Entry {
+    Entry { title, body: "", show: Show::Keys(Keys::Places(p)) }
+}
+
 const fn setting(title: &'static str, f: fn(&Settings) -> String) -> Entry {
     Entry { title, body: "", show: Show::Keys(Keys::Setting(f)) }
 }
@@ -111,19 +158,20 @@ pub const MANUAL: &[Chapter] = &[
     },
     Chapter {
         title: "Gestures",
-        intro: "On a precision touchpad. Four-finger gestures reach Apeiron once Windows' own are off: Settings › Bluetooth & devices › Touchpad › Four-finger gestures › Nothing.",
+        intro: "On a precision touchpad, with the Canvas style (Settings › Touchpad › Style). Four-finger gestures reach Apeiron once Windows' own are off: Settings › Bluetooth & devices › Touchpad › Four-finger gestures › Nothing, or turn on takeover mode.",
         entries: &[
-            gesture("Two-finger scroll", "Pans the canvas over the empty desktop and in the overview.", Gesture::Scroll2),
-            gesture("Pinch", "Zooms out, and back in, around your fingers.", Gesture::Pinch),
+            gesture("Two-finger scroll", "Pans the canvas over the empty desktop and anywhere in the overview. Over a window at 1:1 the app scrolls as usual.", Gesture::Scroll2),
+            gesture("Pinch", "Zooms out, and back in, around your fingers. Over a window at 1:1, pinching out leaves the app and zooms out to the canvas.", Gesture::Pinch),
             gesture("Pinch in over a window", "Steps into that window at 1:1.", Gesture::PinchInto),
             gesture("Four-finger drag", "Pans from anywhere, even over a window.", Gesture::Drag4),
-            gesture("Four-finger tap", "Opens the overview. Tap again to go back in.", Gesture::Tap4),
-            gesture("Spread thumb and three fingers", "Shows the desktop. Do it again to bring the windows back.", Gesture::Spread4),
+            gesture("Four-finger tap", "Opens the overview. Tap again to step back into the window you came from.", Gesture::Tap4),
+            gesture("Spread thumb and three fingers", "Show Desktop: the camera flies to your desktop files at 1:1. Do it again to fly back.", Gesture::Spread4),
+            text("The Classic style", "Settings › Touchpad › Style › Classic brings back the older scheme: three fingers pan and pinch from anywhere, and four-finger swipes do what you set them to."),
         ],
     },
     Chapter {
         title: "In the overview",
-        intro: "Zoomed out, the windows are still live. Hover one and you can type into it.",
+        intro: "Zoomed out, a click steps into a window. To click, scroll and type in windows without zooming in, turn on Settings › Smart camera › Use windows right in the overview (off out of the box).",
         entries: &[
             gesture("Click a window", "Steps into it right where it is.", Gesture::Click),
             gesture("Double-click a window", "Brings it to the middle, then steps in.", Gesture::DoubleClick),
@@ -132,39 +180,43 @@ pub const MANUAL: &[Chapter] = &[
             keys("Peek at a window full size while held", "Space"),
             keys("Close the selected windows", "Delete"),
             keys("Add a window to the selection", "Ctrl+Click"),
-            keys("Drag a window without snapping", "Alt+Drag"),
+            keys("Drag a window freely: no snapping, pushing or grid", "Alt+Drag"),
+            text("Drag a window", "Moves it on the canvas. Its edges snap to its neighbours', and on the dot grid background it settles onto the dots. Turn on Settings › Smart camera › Windows push each other to have it shove the others aside."),
             text("Type to search", "With the pointer over empty canvas, just start typing."),
         ],
     },
     Chapter {
         title: "Placing windows",
-        intro: "Move & Resize the window in front from the keyboard. Its spot on the canvas moves with it.",
+        intro: "Move & Resize the window in front from the keyboard. Its spot on the canvas moves with it. Press a half again for two thirds, then one third.",
         entries: &[
-            keys("Left, right, top or bottom half", "Ctrl+Alt+\u{2190} \u{2192} \u{2191} \u{2193}"),
-            keys("Quarters: top left, top right, bottom left, bottom right", "Ctrl+Alt+U I J K"),
-            keys("Thirds: left, centre, right", "Ctrl+Alt+D F G"),
-            keys("Two thirds: left, right", "Ctrl+Alt+E T"),
-            keys("Fill the screen", "Ctrl+Alt+Enter"),
-            keys("Centre it", "Ctrl+Alt+C"),
-            text("Drag in the overview", "Drag a window to move it on the canvas. Its edges snap to its neighbours'."),
+            places("Left, right, top or bottom half", &[Place::Left, Place::Right, Place::Top, Place::Bottom]),
+            places(
+                "Quarters: top left, top right, bottom left, bottom right",
+                &[Place::TopLeft, Place::TopRight, Place::BottomLeft, Place::BottomRight],
+            ),
+            places("Thirds: left, centre, right", &[Place::FirstThird, Place::CentreThird, Place::LastThird]),
+            places("Two thirds: left, right", &[Place::FirstTwoThirds, Place::LastTwoThirds]),
+            setting("Fill the screen", |s| s.key_place_full.clone()),
+            setting("Centre it", |s| s.key_place_centre.clone()),
         ],
     },
     Chapter {
         title: "Layouts",
         intro: "Save how your windows are arranged, and bring it back whenever you like.",
         entries: &[
-            keys("Save the layout", "Ctrl+Alt+Shift+S"),
-            keys("Bring back layout 1 to 9", "Ctrl+Alt+Shift+1\u{2013}9"),
-            keys("In the overview: save the layout", "Ctrl+S"),
-            keys("In the overview: bring back layout 1 to 9", "1\u{2013}9"),
+            setting("Save the layout", |s| s.key_layout_save.clone()),
+            setting("Bring back layout 1 to 9", |s| tab_range(&s.key_layout_n)),
+            keys("In the overview, over empty canvas: save the layout", "Ctrl+S"),
+            keys("In the overview, over empty canvas: bring back layout 1 to 9", "1\u{2013}9"),
         ],
     },
     Chapter {
         title: "Picture in Picture",
         intro: "Keep any window small and on top while you work in the others.",
         entries: &[
-            keys("Picture in Picture for the window in front", "Ctrl+Alt+P"),
+            setting("Picture in Picture for the window in front", |s| s.key_pip.clone()),
             text("From the menu", "Right-click a window in the overview and pick Picture in Picture."),
+            text("The tile", "Drag it to any corner, push it past a side edge to tuck it away, scroll on it to resize it, and click it to fly back into the window."),
         ],
     },
     Chapter {
@@ -181,8 +233,8 @@ pub const MANUAL: &[Chapter] = &[
         title: "The desktop",
         intro: "The empty canvas is your desktop, files and all.",
         entries: &[
-            text("Show Desktop", "Spread thumb and three fingers and the windows step aside. Do it again to bring them back."),
-            text("Desktop files", "Your desktop's files and folders sit on the canvas too."),
+            text("Show Desktop", "Spread thumb and three fingers (or give Show Desktop to a mouse button or screen corner): the camera flies to your desktop files at 1:1. Do it again to fly back."),
+            text("Desktop files", "Your desktop's files and folders lie on the canvas where the screen first was. Double-click or Enter opens, drag moves, F2 renames, Delete sends to the Recycle Bin, right-click gives the usual menu. Turn it off in Settings › General › Desktop."),
             text("Double-click the desktop", "Opens the overview."),
         ],
     },
@@ -198,7 +250,7 @@ pub const MANUAL: &[Chapter] = &[
     },
     Chapter {
         title: "Takeover mode",
-        intro: "Off out of the box. Turn it on and Apeiron answers two of Windows' own keys.",
+        intro: "Off out of the box (Settings › General › Desktop). Turn it on and the taskbar hides itself, Windows' own three- and four-finger gestures step aside for Apeiron's, and Apeiron answers two of Windows' own keys. Everything goes back as it was when Apeiron quits or pauses.",
         entries: &[keys("Overview", "Win+Tab"), keys("Show Desktop", "Win+D")],
     },
     Chapter {
@@ -421,5 +473,23 @@ mod tests {
         // Rebinding shows up.
         let rebound = Settings { key_overview: "Shift+Win+O".into(), ..Settings::default() };
         assert_eq!(Keys::Setting(|s| s.key_overview.clone()).caps(&rebound), ["Shift", "Win", "O"]);
+    }
+
+    #[test]
+    fn place_keys_come_from_settings() {
+        let halves: &'static [Place] = &[Place::Left, Place::Right, Place::Top, Place::Bottom];
+        let s = Settings::default();
+        assert_eq!(Keys::Places(halves).caps(&s), ["Ctrl", "Alt", "\u{2190} \u{2192} \u{2191} \u{2193}"]);
+        // One rebound: each listed in full; one cleared: left out.
+        let s = Settings { key_place_right: "Shift+Win+Right".into(), key_place_top: String::new(), ..Settings::default() };
+        let caps = Keys::Places(halves).caps(&s);
+        assert_eq!(caps, ["Ctrl", "Alt", "Left", "/", "Shift", "Win", "Right", "/", "Ctrl", "Alt", "Down"]);
+        let none = Settings { key_place_full: String::new(), ..Settings::default() };
+        assert!(Keys::Places(&[Place::Full]).caps(&none).is_empty());
+        // The manual shows the real defaults: Find, Save layout, Next tab.
+        let d = Settings::default();
+        assert!(all_keys().any(|(_, k)| k.caps(&d) == ["Ctrl", "Alt", "S"]));
+        assert!(all_keys().any(|(_, k)| k.caps(&d) == ["Ctrl", "Alt", "Shift", "S"]));
+        assert!(all_keys().any(|(_, k)| k.caps(&d) == ["Ctrl", "Alt", "PageDown"]));
     }
 }

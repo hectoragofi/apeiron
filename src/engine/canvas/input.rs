@@ -12,7 +12,7 @@ use crate::engine::touchpad::Contact;
 use crate::engine::{mouse, snap, wins};
 use crate::shared::{EDGE_B, EDGE_L, EDGE_R, EDGE_T};
 
-use crate::settings::{Background, GestureAction, GestureStyle};
+use crate::settings::{GestureAction, GestureStyle};
 use crate::ui::theme;
 
 use super::{
@@ -166,6 +166,8 @@ impl Canvas {
         let role = match n {
             3 if cfg.three_finger => Role::Canvas,
             2 if !cfg.two_finger_canvas || self.touch.app => Role::Nobody,
+            // Over a picture in picture tile two fingers resize it.
+            2 if !self.gesture.engaged && self.cursor_on_pip() => Role::Nobody,
             2 if self.gesture.engaged || (self.overview && self.shown) || self.cursor_on_canvas() => Role::Canvas,
             2 => Role::Watch,
             _ => Role::Nobody,
@@ -619,7 +621,7 @@ impl Canvas {
     fn grid_moves(&self, d: &Drag) -> Vec<WinMove> {
         let free = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
         let cfg = self.cfg();
-        let grid = cfg.show_grid && cfg.background == Background::DotGrid;
+        let grid = crate::ui::backdrop::grid_shown(&cfg);
         if !grid || !cfg.window_snap || free || d.target.is_none() || d.tab_drop.is_some() || d.moved < 4.0 {
             return Vec::new();
         }

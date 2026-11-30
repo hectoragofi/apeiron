@@ -183,6 +183,27 @@ impl Canvas {
         self.pip.tiles.iter().any(|p| p.id() == id)
     }
 
+    /// The windows in tiles, with the canvas spots they go back to.
+    pub(super) fn pip_wins(&self) -> impl Iterator<Item = &Win> {
+        self.pip.tiles.iter().map(|p| &p.win)
+    }
+
+    /// A window in a tile, to move the canvas spot it goes back to.
+    pub(super) fn pip_win_mut(&mut self, id: isize) -> Option<&mut Win> {
+        self.pip.tiles.iter_mut().find(|p| p.id() == id).map(|p| &mut p.win)
+    }
+
+    /// The pointer is over a tile (its wheel resizes the tile, so two
+    /// fingers there aren't the canvas's).
+    pub(super) fn cursor_on_pip(&self) -> bool {
+        if self.pip.tiles.is_empty() {
+            return false;
+        }
+        let (x, y) = cursor();
+        let h = unsafe { WindowFromPoint(windows::Win32::Foundation::POINT { x: x as i32, y: y as i32 }) };
+        self.pip_of_tile(h).is_some()
+    }
+
     fn pip_at(&self, id: isize) -> Option<usize> {
         self.pip.tiles.iter().position(|p| p.id() == id)
     }
@@ -200,7 +221,7 @@ impl Canvas {
     /// the mouse or the one selected) goes into a tile. With none, the
     /// newest tile comes back.
     pub fn pip_key(&mut self) {
-        if !self.attached || self.quitting || !self.cfg().canvas {
+        if !self.attached || self.quitting || self.paused || !self.cfg().canvas {
             return;
         }
         let target = if self.shown {

@@ -755,6 +755,45 @@ mod tests {
     }
 
     #[test]
+    fn a_v0_6_0_file_takes_both_migrations() {
+        // What v0.6.0 wrote with its defaults: none of this wave's settings,
+        // live windows on, the old tab, find and tidy keys.
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.retain(|k, _| {
+            !(k.starts_with("key_place_")
+                || k.starts_with("key_layout_")
+                || k.starts_with("bg_")
+                || ["gestures_v2", "keys_version", "gesture_style", "push_aside", "key_pip", "key_settings", "key_manual"]
+                    .contains(&k.as_str())
+                || ["desktop_on_canvas", "takeover"].contains(&k.as_str()))
+        });
+        for (k, val) in [
+            ("live_windows", "true"),
+            ("key_find", "\"Ctrl+Alt+F\""),
+            ("key_tidy", "\"Ctrl+Alt+T\""),
+            ("key_next_tab", "\"Ctrl+Alt+Right\""),
+            ("key_prev_tab", "\"Ctrl+Alt+Left\""),
+        ] {
+            o.insert(k.into(), serde_json::from_str(val).unwrap());
+        }
+        let s = Settings::from_json(&v.to_string());
+        let d = Settings::default();
+        // Gestures: the canvas model, live windows off.
+        assert_eq!((s.gesture_style, s.live_windows, s.gestures_v2), (GestureStyle::Canvas, false, true));
+        // Keys: moved, and every Move & Resize key bound (nothing clashes).
+        assert_eq!((&s.key_find, &s.key_tidy, &s.key_next_tab, &s.key_prev_tab), (&d.key_find, &d.key_tidy, &d.key_next_tab, &d.key_prev_tab));
+        assert!(Place::ALL.iter().all(|&p| s.key_place(p) == d.key_place(p)));
+        assert_eq!(s.keys_version, KEYS_VERSION);
+        // The rest of this wave comes in at its defaults.
+        assert_eq!((s.key_pip.as_str(), s.desktop_on_canvas, s.takeover, s.push_aside), ("Ctrl+Alt+P", true, false, false));
+        assert_eq!(s, d);
+        // Saved and read again, nothing runs twice: choices made since stick.
+        let chosen = Settings { live_windows: true, key_next_tab: "Ctrl+Alt+Right".into(), key_place_right: String::new(), ..s };
+        assert_eq!(Settings::from_json(&chosen.to_json()), chosen);
+    }
+
+    #[test]
     fn old_files_move_to_the_canvas_model_once() {
         let old = Settings::from_json(r#"{ "live_windows": true, "three_finger": true }"#);
         assert_eq!((old.gesture_style, old.live_windows, old.gestures_v2), (GestureStyle::Canvas, false, true));

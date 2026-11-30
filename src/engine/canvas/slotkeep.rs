@@ -43,7 +43,8 @@ impl Canvas {
         // Where the canvas rests at 1:1: in the overview, where Esc goes.
         let camera = if self.shown { self.origin } else { (self.cam_x, self.cam_y) };
         let focused = if self.shown { self.focused } else { Some(unsafe { GetForegroundWindow() }.0 as isize) };
-        let all: Vec<&Win> = self.wins.iter().chain(&self.tabbed).chain(&self.away).collect();
+        // Windows in picture in picture are saved at the spot they go back to.
+        let all: Vec<&Win> = self.wins.iter().chain(&self.tabbed).chain(&self.away).chain(self.pip_wins()).collect();
         let windows: Vec<SlotWin> = all
             .iter()
             .map(|w| {
@@ -105,9 +106,11 @@ impl Canvas {
         self.selected.clear();
 
         // Which saved window each open one is: on the canvas, hidden tabs,
-        // then minimized ones (those keep their spot for when they're back).
-        let ids: Vec<isize> = self.wins.iter().chain(&self.tabbed).chain(&self.away).map(Win::id).collect();
-        let keys: Vec<WinKey> = self.wins.iter().chain(&self.tabbed).chain(&self.away).map(Win::key).collect();
+        // then minimized ones (those keep their spot for when they're back),
+        // and ones in picture in picture (open, so never started again).
+        let ids: Vec<isize> = self.wins.iter().chain(&self.tabbed).chain(&self.away).chain(self.pip_wins()).map(Win::id).collect();
+        let keys: Vec<WinKey> =
+            self.wins.iter().chain(&self.tabbed).chain(&self.away).chain(self.pip_wins()).map(Win::key).collect();
         let mut id_of: Vec<Option<isize>> = vec![None; slot.windows.len()];
         for (k, j) in slots::match_windows(&slot, &keys).into_iter().enumerate() {
             if let Some(j) = j {
@@ -134,6 +137,9 @@ impl Canvas {
                     moves.push((id, (w.x, w.y), (sw.x, sw.y)));
                 }
             } else if let Some(w) = self.away.iter_mut().find(|w| w.id() == id) {
+                (w.x, w.y) = (sw.x, sw.y);
+            } else if let Some(w) = self.pip_win_mut(id) {
+                // Its tile stays; it goes back to the saved spot.
                 (w.x, w.y) = (sw.x, sw.y);
             }
         }
