@@ -410,7 +410,7 @@ mod tests {
         let (a, b) = (key("code.exe", "C", "a.rs"), key("code.exe", "C", "b.rs"));
         let n = key("notepad.exe", "Notepad", "x.txt");
         // Group 0 could take b.rs by app, but group 1 wants it exactly.
-        let w = want(&[&[a, n.clone()], &[b.clone()]]);
+        let w = want(&[&[a, n.clone()], std::slice::from_ref(&b)]);
         let got = match_tabs(&w, &[b, n], &[true, true]);
         assert_eq!(got, vec![vec![None, Some(1)], vec![Some(0)]]);
     }
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn tabs_never_share_a_window() {
         let k = key("a.exe", "A", "1");
-        let w = want(&[&[k.clone(), k.clone()], &[k.clone()]]);
+        let w = want(&[&[k.clone(), k.clone()], std::slice::from_ref(&k)]);
         let got = match_tabs(&w, &[k.clone(), k.clone(), k], &[false, false]);
         assert_eq!(got, vec![vec![Some(0), Some(1)], vec![Some(2)]]);
     }

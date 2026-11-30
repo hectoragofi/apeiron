@@ -163,7 +163,7 @@ impl Canvas {
         if let Some(id) = id.filter(|&id| in_view.is_some() && self.is_hidden_tab(id)) {
             self.switch_tab(id);
         }
-        match in_view.and_then(|_| id).and_then(|id| self.index(id)) {
+        match in_view.and(id).and_then(|id| self.index(id)) {
             Some(i) => {
                 let h = self.wins[i].hwnd;
                 self.search = None;
