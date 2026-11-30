@@ -692,9 +692,9 @@ impl SettingsView {
         });
         let hint = match value {
             GestureStyle::Canvas => {
-                "Two fingers scroll and pinch the canvas; four fingers drag it from anywhere, tap for the overview, spread for the desktop."
+                "Two fingers stay the app's. Three fingers pan and pinch from anywhere; four-finger swipes do what they're set to below (up opens the overview), tap for the overview, spread for the desktop."
             }
-            GestureStyle::Classic => "Three fingers pan and pinch from anywhere; four-finger swipes do what they're set to below.",
+            GestureStyle::Classic => "Like Canvas, but two fingers can also pan over the empty desktop (below).",
         };
         row("Gestures", hint).child(
             div()
@@ -914,15 +914,12 @@ impl SettingsView {
     fn touchpad(&mut self, s: &Settings, cx: &mut Context<Self>) -> Vec<Div> {
         let times = |v: f64| format!("{v:.2}×");
         let canvas = s.gesture_style == GestureStyle::Canvas;
-        let mut gestures = Vec::new();
-        if !canvas {
-            gestures.extend([
-                self.picker("four_up", "↑", "Four fingers up", s.four_up, |s| &mut s.four_up, cx),
-                self.picker("four_down", "↓", "Four fingers down", s.four_down, |s| &mut s.four_down, cx),
-                self.picker("four_left", "←", "Four fingers left", s.four_left, |s| &mut s.four_left, cx),
-                self.picker("four_right", "→", "Four fingers right", s.four_right, |s| &mut s.four_right, cx),
-            ]);
-        }
+        let mut gestures = vec![
+            self.picker("four_up", "↑", "Four fingers up", s.four_up, |s| &mut s.four_up, cx),
+            self.picker("four_down", "↓", "Four fingers down", s.four_down, |s| &mut s.four_down, cx),
+            self.picker("four_left", "←", "Four fingers left", s.four_left, |s| &mut s.four_left, cx),
+            self.picker("four_right", "→", "Four fingers right", s.four_right, |s| &mut s.four_right, cx),
+        ];
         gestures.extend([
             self.picker("four_tap", "◉", "Four-finger tap", s.four_tap, |s| &mut s.four_tap, cx),
             self.picker("three_tap", "●", "Three-finger tap", s.three_tap, |s| &mut s.three_tap, cx),
@@ -931,28 +928,28 @@ impl SettingsView {
             section("Style"),
             card(vec![self.gesture_style(s.gesture_style, cx)]),
             section("Moving around"),
-            card(vec![
-                self.toggle(
+            card({
+                let mut rows = vec![self.toggle(
                     "three",
                     "Three fingers anywhere",
                     "Pan and pinch the canvas from inside any app.",
                     s.three_finger,
                     |s| &mut s.three_finger,
                     cx,
-                ),
-                self.toggle(
-                    "two",
-                    if canvas { "Two fingers on the canvas" } else { "Two fingers on the desktop" },
-                    if canvas {
-                        "Scroll and pinch the canvas over the desktop and in the overview. Over a window, pinch out to see the canvas."
-                    } else {
-                        "Pan and pinch while the pointer is over empty canvas."
-                    },
-                    s.two_finger_canvas,
-                    |s| &mut s.two_finger_canvas,
-                    cx,
-                ),
-            ]),
+                )];
+                // Under the canvas style two fingers are always the app's.
+                if !canvas {
+                    rows.push(self.toggle(
+                        "two",
+                        "Two fingers on the desktop",
+                        "Pan and pinch while the pointer is over empty canvas.",
+                        s.two_finger_canvas,
+                        |s| &mut s.two_finger_canvas,
+                        cx,
+                    ));
+                }
+                rows
+            }),
             section("Feel"),
             card(vec![
                 self.stepper("pan", "Pan speed", "", s.pan_speed, settings::PAN_SPEED, times, |s| &mut s.pan_speed, cx),
