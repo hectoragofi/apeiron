@@ -1,10 +1,13 @@
-//! What the canvas shows behind the windows: the wallpaper as one endless
-//! scene that drifts by slower than the windows (parallax), or a dot grid.
+//! What the canvas shows behind the windows: a picture (the wallpaper or
+//! one of your own) as one endless scene that drifts by slower than the
+//! windows (parallax), a colour, a gradient, or a dot grid. Zooming out
+//! blurs and dims it (as far as the settings say), so the windows stand out.
 //!
-//! Both are pure functions of the snapshot's camera, so the overlay and the
-//! background window paint the same pixels and the hand-off between them
-//! never shows.
+//! All of it is a pure function of the snapshot's camera, so the overlay
+//! and the background window paint the same pixels and the hand-off between
+//! them never shows.
 
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use super::theme;
@@ -16,16 +19,150 @@ use crate::wallpaper::{self, Wallpaper};
 /// it gently, so it still reads as the same place.
 const ZOOM_EXP: f64 = 0.35;
 
-/// Paints the backdrop into `bounds` (the whole window).
-pub fn paint(bounds: Bounds<Pixels>, window: &mut Window, snap: &Snapshot, settings: &Settings, scale: f32) {
-    if settings.background == Background::Wallpaper {
-        if let Some(wp) = wallpaper::current() {
-            paint_wallpaper(bounds, window, snap, &wp, settings.parallax, scale);
-            return;
-        }
+/// Blur and dim are at their fullest from this zoom out.
+const FULL_AT: f64 = 0.2;
+
+/// Below this a crossfade layer isn't worth painting.
+const INVISIBLE: f32 = 0.004;
+
+/// How far the camera has zoomed out, for blur and dim: 0 at 1:1, easing
+/// up to 1 at `FULL_AT` and beyond (on a log scale, so each halving of the
+/// zoom counts the same).
+pub fn zoom_amount(zoom: f64) -> f64 {
+    if zoom.is_nan() {
+        return 0.0;
     }
-    if settings.show_grid {
-        paint_grid(bounds, window, snap.cam_x, snap.cam_y, snap.zoom, scale);
+    if zoom <= FULL_AT {
+        return 1.0;
+    }
+    let t = (zoom.ln() / FULL_AT.ln()).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Which two blur levels to show and how much of the upper one: for a
+/// `strength` from 0 (sharp, level 0) to 1 (the most blurred of `levels`
+/// pre-blurred copies), `(lower, upper, t)` where the upper level is laid
+/// over the lower at opacity `t`. Levels are numbered from 0 (the sharp
+/// picture) to `levels`.
+pub fn blur_mix(strength: f64, levels: usize) -> (usize, usize, f32) {
+    if levels == 0 || strength.is_nan() || strength <= 0.0 {
+        return (0, 0, 0.0);
+    }
+    let p = strength.min(1.0) * levels as f64;
+    let lower = (p.floor() as usize).min(levels);
+    if lower == levels {
+        return (levels, levels, 0.0);
+    }
+    (lower, lower + 1, (p - lower as f64) as f32)
+}
+
+/// The black laid over the background at this zoom, 0 to 1.
+pub fn dim_alpha(settings: &Settings, zoom: f64) -> f32 {
+    (settings.bg_dim * zoom_amount(zoom)).clamp(0.0, 1.0) as f32
+}
+
+/// The backdrop, filling its parent: what `settings` pick, blurred and
+/// dimmed for the snapshot's zoom.
+pub fn element(snap: &Snapshot, settings: &Settings, scale: f32) -> Div {
+    // Only the camera matters here; the window lists stay behind.
+    let snap = &Snapshot {
+        cam_x: snap.cam_x,
+        cam_y: snap.cam_y,
+        zoom: snap.zoom,
+        screen_w: snap.screen_w,
+        screen_h: snap.screen_h,
+        ..Default::default()
+    };
+    let layer = || div().absolute().top_0().left_0().size_full();
+    let amount = zoom_amount(snap.zoom);
+    let picture = if settings.background.is_picture() { wallpaper::current() } else { None };
+    let mut root = layer();
+    root = match (settings.background, picture) {
+        (_, Some(wp)) => {
+            let (lower, upper, t) = blur_mix(settings.bg_blur * amount, wp.blurred.len());
+            let paint_level = |level: usize| {
+                let (snap, wp, parallax) = (snap.clone(), wp.clone(), settings.parallax);
+                canvas(|_, _, _| (), move |bounds, _, window, _| paint_picture(bounds, window, &snap, &wp, level, parallax, scale))
+                    .absolute()
+                    .size_full()
+            };
+            // The upper level alone once it's all but opaque.
+            let base = if t > 1.0 - INVISIBLE { upper } else { lower };
+            root.child(paint_level(base))
+                .when(t > INVISIBLE && t <= 1.0 - INVISIBLE, |d| d.child(layer().opacity(t).child(paint_level(upper))))
+        }
+        (Background::Solid, _) => root.bg(theme::color(settings.bg_color)),
+        (Background::Gradient, _) => root.bg(gradient(settings)),
+        // The dot grid, and a picture that isn't there (yet).
+        _ => {
+            if settings.show_grid {
+                let snap = snap.clone();
+                root.child(
+                    canvas(|_, _, _| (), move |bounds, _, window, _| {
+                        paint_grid(bounds, window, snap.cam_x, snap.cam_y, snap.zoom, scale)
+                    })
+                    .absolute()
+                    .size_full(),
+                )
+            } else {
+                root
+            }
+        }
+    };
+    let dim = dim_alpha(settings, snap.zoom);
+    root.when(dim > INVISIBLE, |d| d.child(layer().bg(hsla(0.0, 0.0, 0.0, dim))))
+}
+
+/// The gradient background as GPUI paints it.
+pub fn gradient(settings: &Settings) -> gpui::Background {
+    linear_gradient(
+        settings.bg_gradient_angle as f32,
+        linear_color_stop(theme::color(settings.bg_gradient_from), 0.0),
+        linear_color_stop(theme::color(settings.bg_gradient_to), 1.0),
+    )
+}
+
+/// Paints the picture's mirror tiles at blur `level`: 0 is the sharp
+/// picture, from its four quarters; above that the pre-blurred tiles.
+fn paint_picture(
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    snap: &Snapshot,
+    wp: &Wallpaper,
+    level: usize,
+    parallax: f64,
+    scale: f32,
+) {
+    match level.checked_sub(1).and_then(|i| wp.blurred.get(i)) {
+        Some(tile) => paint_blurred(bounds, window, snap, wp, tile, parallax, scale),
+        None => paint_wallpaper(bounds, window, snap, wp, parallax, scale),
+    }
+}
+
+/// One pre-blurred image per mirror tile, its wrapped border hanging
+/// outside and clipped away like the sharp quarters'.
+fn paint_blurred(
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    snap: &Snapshot,
+    wp: &Wallpaper,
+    tile: &std::sync::Arc<RenderImage>,
+    parallax: f64,
+    scale: f32,
+) {
+    let s = scale as f64;
+    let at = |v: f64| px((v / s) as f32);
+    let pad = wallpaper::PAD as f64;
+    let size_px = tile.size(0);
+    let texels = (size_px.width.0 as f64 - 2.0 * pad, size_px.height.0 as f64 - 2.0 * pad);
+    for (x, y, w, h) in tiles(snap, wp.w, wp.h, parallax) {
+        let (r, b) = ((x + w).round(), (y + h).round());
+        let (dx, dy) = (pad * (r - x) / texels.0, pad * (b - y) / texels.1);
+        let image = Bounds::new(bounds.origin + point(at(x - dx), at(y - dy)), size(at(r - x + 2.0 * dx), at(b - y + 2.0 * dy)));
+        let place = Bounds::new(bounds.origin + point(at(x), at(y)), size(at(r - x + 1.0), at(b - y + 1.0)));
+        window.with_content_mask(Some(ContentMask { bounds: place }), |window| {
+            let _ = window.paint_image(image, Corners::default(), tile.clone(), 0, false);
+        });
     }
 }
 
@@ -173,5 +310,56 @@ mod tests {
         let (x, y, ..) = t.iter().copied().find(|r| r.0 <= 960.0 && r.1 <= 540.0 && r.0 + r.2 > 960.0 && r.1 + r.3 > 540.0).unwrap();
         // The picture (top-left quarter) is centred on the screen.
         assert!((x + 1920.0 * k / 2.0 - 960.0).abs() <= 1.0 && (y + 1080.0 * k / 2.0 - 540.0).abs() <= 1.0);
+    }
+
+    use super::{blur_mix, zoom_amount};
+
+    #[test]
+    fn no_blur_or_dim_at_one_to_one() {
+        assert_eq!(zoom_amount(1.0), 0.0);
+        assert_eq!(blur_mix(0.0, 3), (0, 0, 0.0));
+        let s = crate::settings::Settings::default();
+        assert_eq!(super::dim_alpha(&s, 1.0), 0.0);
+    }
+
+    #[test]
+    fn zoom_amount_grows_as_you_zoom_out() {
+        let zs = [1.0, 0.9, 0.7, 0.5, 0.35, 0.25, 0.2, 0.1, 0.04];
+        let a: Vec<f64> = zs.iter().map(|&z| zoom_amount(z)).collect();
+        assert!(a.windows(2).all(|w| w[1] >= w[0]), "{a:?}");
+        assert!((0.001..0.05).contains(&a[1]), "barely any at 0.9: {}", a[1]);
+        assert_eq!(zoom_amount(0.2), 1.0);
+        assert_eq!(zoom_amount(0.04), 1.0);
+        assert_eq!(zoom_amount(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn blur_levels_crossfade_in_order() {
+        // A third of the way: between sharp and the first level.
+        let (lo, hi, t) = blur_mix(1.0 / 6.0, 3);
+        assert_eq!((lo, hi), (0, 1));
+        assert!((t - 0.5).abs() < 1e-6);
+        // Exactly on a level: that level, nothing over it.
+        let (lo, _, t) = blur_mix(0.5, 2);
+        assert_eq!(lo, 1);
+        assert!(t.abs() < 1e-6);
+        // All the way and beyond: the most blurred level alone.
+        assert_eq!(blur_mix(1.0, 3), (3, 3, 0.0));
+        assert_eq!(blur_mix(5.0, 3), (3, 3, 0.0));
+        // No levels: always sharp.
+        assert_eq!(blur_mix(0.8, 0), (0, 0, 0.0));
+    }
+
+    #[test]
+    fn blur_mix_is_continuous() {
+        // Shown blur (level + t) never jumps as strength sweeps.
+        let mut last = 0.0f64;
+        for i in 0..=300 {
+            let (lo, _, t) = blur_mix(i as f64 / 300.0, 3);
+            let shown = lo as f64 + t as f64;
+            assert!(shown >= last - 1e-6 && shown - last < 0.02, "{i}: {last} -> {shown}");
+            last = shown;
+        }
+        assert!((last - 3.0).abs() < 1e-9);
     }
 }

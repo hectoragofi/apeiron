@@ -51,12 +51,14 @@ Middle click, the back/forward side buttons and the four screen corners can each
 | `Ctrl` `Alt` `Z` | Overview: fit everything, or zoom back in |
 | `Ctrl` `Alt` `F` | Find a window |
 | `Ctrl` `Alt` `T` | Tidy up |
+| `Ctrl` `Alt` `,` | Settings |
+| `Ctrl` `Alt` `/` | How to use: every gesture and key, acted out |
 | `Ctrl` `Alt` `Q` | Quit |
 
 ## Features
 
 - **Live everything.** Motion runs on GPU-composited DWM thumbnails, so apps keep rendering while you fly.
-- **Wallpaper as the world.** Your wallpaper tiles endlessly and drifts behind windows with parallax. Or switch to a calm dot grid.
+- **Wallpaper as the world.** Your wallpaper (or any picture) tiles endlessly and drifts behind windows with parallax. Or pick a colour, a gradient or a calm dot grid. Zooming out softly blurs and dims it so the windows stand out (**Settings › Background**).
 - **Minimap.** A live map in the corner. Click or drag it to travel.
 - **Smart camera.** Flicks stop on the next window, landing frames the window you land on, pinches snap to fit a window or group, and zoomed-out pans settle on groups. Each one can be turned off in Settings.
 - **Remembers your layout** between sessions. Or tidy everything into rows on every start (**Settings › Canvas › Tidy up on launch**).

@@ -119,6 +119,24 @@ pub struct Settings {
     /// four-finger touchpad gestures are off so Apeiron gets them. All put
     /// back on quit or pause.
     pub takeover: bool,
+    // ---- Backgrounds and the How to use page --------------------------------
+    /// The colour behind the windows when the background is a solid colour,
+    /// 0xRRGGBB.
+    pub bg_color: u32,
+    /// The gradient's two colours (0xRRGGBB), and its angle in degrees the
+    /// CSS way: 0 runs from the bottom up to the top, 90 from left to right.
+    pub bg_gradient_from: u32,
+    pub bg_gradient_to: u32,
+    pub bg_gradient_angle: u32,
+    /// The picture file shown when the background is a picture of your own.
+    pub bg_image: String,
+    /// How blurred and how dimmed the background gets as you zoom out, 0 to
+    /// 1 (none at 1:1, all of it far out).
+    pub bg_blur: f64,
+    pub bg_dim: f64,
+    /// Opens the settings window, and its How to use page.
+    pub key_settings: String,
+    pub key_manual: String,
 }
 
 /// What a custom gesture does.
@@ -229,6 +247,16 @@ impl Default for Settings {
             // ---- desktop files, Show Desktop and takeover mode ----
             desktop_on_canvas: true,
             takeover: false,
+            // ---- Backgrounds and the How to use page ----
+            bg_color: 0x1d2230,
+            bg_gradient_from: 0x2d3f66,
+            bg_gradient_to: 0x0f1115,
+            bg_gradient_angle: 135,
+            bg_image: String::new(),
+            bg_blur: 0.5,
+            bg_dim: 0.3,
+            key_settings: "Ctrl+Alt+,".into(),
+            key_manual: "Ctrl+Alt+/".into(),
         }
     }
 }
@@ -242,6 +270,20 @@ pub enum Background {
     #[default]
     Wallpaper,
     DotGrid,
+    /// One colour (`bg_color`).
+    Solid,
+    /// Two colours blending at an angle (`bg_gradient_*`).
+    Gradient,
+    /// A picture file of your own (`bg_image`), shown like the wallpaper.
+    /// Falls back to the dot grid when it can't be read.
+    Image,
+}
+
+impl Background {
+    /// Painted from a picture: these drift with parallax and blur.
+    pub fn is_picture(self) -> bool {
+        matches!(self, Background::Wallpaper | Background::Image)
+    }
 }
 
 /// The range a numeric setting may take and how far one stepper click moves it.
@@ -257,6 +299,8 @@ pub const PINCH_SPEED: Limits = Limits { min: 0.25, max: 3.0, step: 0.25 };
 pub const FLICK: Limits = Limits { min: 0.0, max: 1.0, step: 0.05 };
 pub const GAP: Limits = Limits { min: 0.0, max: 200.0, step: 10.0 };
 pub const PARALLAX: Limits = Limits { min: 0.0, max: 1.0, step: 0.05 };
+pub const BG_BLUR: Limits = Limits { min: 0.0, max: 1.0, step: 0.1 };
+pub const BG_DIM: Limits = Limits { min: 0.0, max: 0.8, step: 0.1 };
 
 impl Limits {
     pub fn clamp(&self, v: f64, default: f64) -> f64 {
@@ -355,6 +399,15 @@ impl Settings {
             key_next_tab: crate::hotkey::normalized(&self.key_next_tab),
             key_prev_tab: crate::hotkey::normalized(&self.key_prev_tab),
             key_tab_n: crate::hotkey::with_key(&self.key_tab_n, "1"),
+            // ---- Backgrounds and the How to use page ----
+            bg_color: self.bg_color & 0xffffff,
+            bg_gradient_from: self.bg_gradient_from & 0xffffff,
+            bg_gradient_to: self.bg_gradient_to & 0xffffff,
+            bg_gradient_angle: self.bg_gradient_angle % 360,
+            bg_blur: BG_BLUR.clamp(self.bg_blur, d.bg_blur),
+            bg_dim: BG_DIM.clamp(self.bg_dim, d.bg_dim),
+            key_settings: crate::hotkey::normalized(&self.key_settings),
+            key_manual: crate::hotkey::normalized(&self.key_manual),
             ..self
         }
     }
@@ -421,6 +474,16 @@ mod tests {
             corner_br: GestureAction::ShowDesktop,
             desktop_on_canvas: false,
             takeover: true,
+            // ---- Backgrounds and the How to use page ----
+            bg_color: 0x123456,
+            bg_gradient_from: 0x111111,
+            bg_gradient_to: 0x222222,
+            bg_gradient_angle: 90,
+            bg_image: r"C:\pictures\sea.jpg".into(),
+            bg_blur: 0.7,
+            bg_dim: 0.4,
+            key_settings: String::new(),
+            key_manual: "Ctrl+Alt+/".into(),
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&Settings::default().to_json()), Settings::default());
@@ -444,6 +507,8 @@ mod tests {
         assert!(Settings::default().to_json().contains(r#""background": "wallpaper""#));
         let s = Settings::from_json(r#"{ "background": "dot_grid" }"#);
         assert_eq!(s.background, Background::DotGrid);
+        let s = Settings::from_json(r#"{ "background": "gradient", "bg_blur": 7, "bg_dim": -1, "bg_gradient_angle": 450 }"#);
+        assert_eq!((s.background, s.bg_blur, s.bg_dim, s.bg_gradient_angle), (Background::Gradient, BG_BLUR.max, BG_DIM.min, 90));
     }
 
     #[test]
