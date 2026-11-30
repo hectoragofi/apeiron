@@ -172,9 +172,17 @@ Overview. Ignore wheel events within 1.5 s of a touchpad frame. Pan/pinch/flick
 multipliers come from Settings.
 
 Hotkeys (engine, `RegisterHotKey` on the message-only window; failures warn):
-`Ctrl+Alt+Z` overview toggle, `Ctrl+Alt+F` find, `Ctrl+Alt+T` tidy,
+`Ctrl+Alt+Z` overview toggle, `Ctrl+Alt+S` find, `Ctrl+Alt+R` tidy,
 `Ctrl+Alt+Q` quit, `Esc` (registered only while overlay is up) leaves
-overview/search.
+overview/search. Tabs: `Ctrl+Alt+PageDown`/`PageUp` next/previous,
+`Ctrl+Alt+1`-`9` tab N. Move & Resize (window in front, within its monitor's
+work area, visible frames edge to edge): `Ctrl+Alt` + arrows halves (again:
+2/3, then 1/3), `U I J K` quarters, `D F G` thirds, `E T` two-thirds,
+`Enter` fill, `C` centre. Layout slots (`layouts.json`): `Ctrl+Alt+Shift+S`
+saves into the next free slot, `Ctrl+Alt+Shift+1`-`9` restore; in the
+overview over empty canvas also `Ctrl+S` and `1`-`9`. Older settings files
+still on the old defaults (`Ctrl+Alt+Left/Right` tabs, `F` find, `T` tidy) are
+moved once (`keys_version`).
 
 Windows:
 - **Overlay**: GPUI PopUp, fullscreen primary, restyled borderless topmost,
@@ -229,7 +237,7 @@ doesn't exist yet.
 when zoom < 0.75 each window gets a label above it: 16px app icon + title
 (truncated). Hover ring on the window under the mouse in overview. Icons from
 `WM_GETICON`/`GCLP_HICON` → 32×32 BGRA → GPUI image, cached per HWND.
-Search (Ctrl+Alt+F or tray): overview + centred search field at the top; type
+Search (Ctrl+Alt+S or tray): overview + centred search field at the top; type
 to filter by title/exe (case-insensitive, prefix matches rank first); matching
 windows stay bright, others dim; ↑/↓ select, Enter flies to + focuses, Esc
 closes. The camera gently frames the selected result as you move through them.

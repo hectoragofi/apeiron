@@ -651,6 +651,8 @@ impl Canvas {
         if !changed {
             return;
         }
+        // Apps a layout restore started again: their windows take their spots.
+        self.claim_relaunched(&opened, false);
         self.prune_away();
         self.prune_tabs();
         self.selected.retain(|id| self.wins.iter().any(|w| w.id() == *id));
@@ -862,7 +864,7 @@ impl Canvas {
 
     /// Moves real window `i` to its canvas spot; returns whether its
     /// out-of-reach status changed.
-    fn place_one(&mut self, i: usize, wait: bool) -> bool {
+    pub(super) fn place_one(&mut self, i: usize, wait: bool) -> bool {
         let w = &mut self.wins[i];
         // Windows stops honouring coordinates past roughly +-32k.
         let x = (w.x - self.cam_x).round().clamp(-30000.0, 30000.0) as i32;

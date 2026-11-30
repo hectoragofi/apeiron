@@ -253,6 +253,11 @@ pub enum Command {
     /// A request from an IPC client (see `crate::ipc`).
     Ipc(crate::ipc::IpcCall),
     Quit,
+    /// Saves the layout into slot 1 to 9, or with None the next free one.
+    SaveSlot(Option<u8>),
+    /// Puts the layout saved in this slot back.
+    RestoreSlot(u8),
+    DeleteSlot(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +272,8 @@ pub enum UiEvent {
     /// A tab group's shown window moved: its tab bar follows at once.
     TabsMoved,
     Quit,
+    /// A layout slot was saved or deleted: the tray and settings list them.
+    LayoutsChanged,
 }
 
 /// A queued `Redraw` that no frame has picked up after this long is sent

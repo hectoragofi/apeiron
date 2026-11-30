@@ -5,6 +5,8 @@
 pub mod canvas;
 pub mod keys;
 pub mod mouse;
+pub mod placement;
+pub mod procinfo;
 pub mod tidy;
 pub mod ticker;
 pub mod trace;
@@ -46,6 +48,9 @@ pub const WM_APP_PEEK: u32 = WM_APP + 7;
 pub const WM_APP_TYPE: u32 = WM_APP + 8;
 /// The installed apps have been read again.
 pub const WM_APP_APPS: u32 = WM_APP + 9;
+/// From the keyboard hook, in the overview: Ctrl+S (`wparam` 0) saves the
+/// layout, a digit restores that slot.
+pub const WM_APP_SLOT: u32 = WM_APP + 21;
 
 pub const HOTKEY_OVERVIEW: i32 = 1;
 pub const HOTKEY_QUIT: i32 = 2;
@@ -60,6 +65,13 @@ pub const HOTKEY_PREV_TAB: i32 = 21;
 /// Tab 1 of the group in front; up to `+ 8` for tab 9 (the last).
 pub const HOTKEY_TAB_1: i32 = 31;
 const HOTKEY_TAB_9: i32 = HOTKEY_TAB_1 + 8;
+/// Move & Resize: `+ k` for `placement::Place::ALL[k]`.
+pub const HOTKEY_PLACE_0: i32 = 100;
+const HOTKEY_PLACE_LAST: i32 = HOTKEY_PLACE_0 + placement::Place::ALL.len() as i32 - 1;
+/// Save the layout into the next free slot; restore slot 1 to 9.
+pub const HOTKEY_SLOT_SAVE: i32 = 130;
+pub const HOTKEY_SLOT_1: i32 = 131;
+const HOTKEY_SLOT_9: i32 = HOTKEY_SLOT_1 + 8;
 
 /// Retries draining commands that arrived while the canvas was busy.
 const TIMER_DRAIN: usize = 50;
@@ -314,6 +326,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_canvas(|c| c.apps_loaded());
             return LRESULT(0);
         }
+        WM_APP_SLOT => {
+            with_canvas(|c| match wp.0 {
+                0 => c.command(Command::SaveSlot(None)),
+                n => c.command(Command::RestoreSlot(n as u8)),
+            });
+            return LRESULT(0);
+        }
         WM_APP_MOUSE => {
             with_canvas(|c| c.on_mouse_hook(wp.0, mouse::unpack(lp)));
             return LRESULT(0);
@@ -350,6 +369,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 HOTKEY_NEXT_TAB => c.step_tabs(1),
                 HOTKEY_PREV_TAB => c.step_tabs(-1),
                 k @ HOTKEY_TAB_1..=HOTKEY_TAB_9 => c.jump_to_tab((k - HOTKEY_TAB_1) as usize + 1),
+                k @ HOTKEY_PLACE_0..=HOTKEY_PLACE_LAST => c.place_key(placement::Place::ALL[(k - HOTKEY_PLACE_0) as usize]),
+                HOTKEY_SLOT_SAVE => c.command(Command::SaveSlot(None)),
+                k @ HOTKEY_SLOT_1..=HOTKEY_SLOT_9 => c.command(Command::RestoreSlot((k - HOTKEY_SLOT_1) as u8 + 1)),
                 _ => {}
             });
             return LRESULT(0);

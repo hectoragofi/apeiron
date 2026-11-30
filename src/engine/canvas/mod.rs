@@ -18,9 +18,11 @@ mod ipc;
 mod live;
 mod menu;
 mod peek;
+mod placing;
 mod reserve;
 mod resize;
 mod search;
+mod slotkeep;
 mod tabdrag;
 mod tabkeep;
 mod tabs;
@@ -351,6 +353,15 @@ pub struct Canvas {
     ipc_flags: (bool, bool),
     /// Times motion has come to rest (published as `Snapshot::settles`).
     ipc_settles: u64,
+
+    // ---- Move & Resize keys and layout slots --------------------------------
+    /// A Move & Resize key pressed in the overview: the window, the place,
+    /// and when; applied once the canvas lands (see `placing`).
+    place_after: Option<(isize, crate::engine::placement::Place, Instant)>,
+    /// The saved layout slots (`layouts.json`).
+    slots: crate::slots::Slots,
+    /// Windows a slot restore started apps for, waiting to appear.
+    slot_wait: Option<slotkeep::SlotWait>,
 }
 
 impl Canvas {
@@ -435,6 +446,9 @@ impl Canvas {
             ipc_back: None,
             ipc_flags: (false, false),
             ipc_settles: 0,
+            place_after: None,
+            slots: crate::slots::Slots::load(),
+            slot_wait: None,
         }
     }
 
@@ -503,6 +517,9 @@ impl Canvas {
             }
             Command::Ipc(call) => self.ipc(call),
             Command::Quit => self.quit(),
+            Command::SaveSlot(n) => self.save_slot(n),
+            Command::RestoreSlot(n) => self.restore_slot(n),
+            Command::DeleteSlot(n) => self.delete_slot(n),
         }
     }
 
@@ -520,6 +537,7 @@ impl Canvas {
         wins::clear_parked();
         // Read the installed apps now, so the first search has them.
         self.refresh_apps();
+        keys::set_saved_slots(self.slots.mask());
         self.load_tabs();
         self.restore_layout();
         self.restore_tabs();
@@ -568,6 +586,9 @@ impl Canvas {
                         self.adopt();
                     } else {
                         self.sync(false);
+                        let arrived = self.arrived.clone();
+                        let claimed = self.claim_relaunched(&arrived, true);
+                        self.arrived.retain(|id| !claimed.contains(id));
                         self.fix_maximized_tabs();
                         self.join_arrivals();
                         self.welcome_back();
@@ -611,6 +632,8 @@ impl Canvas {
         let bound = [&cfg.key_overview, &cfg.key_find, &cfg.key_tidy, &cfg.key_quit]
             .into_iter()
             .chain([&cfg.key_next_tab, &cfg.key_prev_tab, &cfg.key_tab_n])
+            .chain(crate::engine::placement::Place::ALL.iter().map(|&p| cfg.key_place(p)))
+            .chain([&cfg.key_layout_save, &cfg.key_layout_n])
             .map(|k| k.as_str())
             .collect::<Vec<_>>()
             .join("\n");

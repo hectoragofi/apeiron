@@ -250,6 +250,10 @@ pub fn run(shared: Shared, engine: EngineHandle, ui_rx: async_channel::Receiver<
                     UiEvent::Quit => cx.quit(),
                     UiEvent::Screen | UiEvent::TabsMoved => {}
                     UiEvent::Update => crate::tray::show_update(),
+                    UiEvent::LayoutsChanged => {
+                        crate::tray::show_layouts(&shared.settings());
+                        settings_window::refresh(cx);
+                    }
                 });
                 // Out here GPUI isn't mid-update, so the paint it runs
                 // synchronously can take the app.
