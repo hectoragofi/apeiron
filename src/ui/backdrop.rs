@@ -327,7 +327,7 @@ mod tests {
         let zs = [1.0, 0.9, 0.7, 0.5, 0.35, 0.25, 0.2, 0.1, 0.04];
         let a: Vec<f64> = zs.iter().map(|&z| zoom_amount(z)).collect();
         assert!(a.windows(2).all(|w| w[1] >= w[0]), "{a:?}");
-        assert!(a[1] > 0.0 && a[1] < 0.05, "barely any at 0.9: {}", a[1]);
+        assert!((0.001..0.05).contains(&a[1]), "barely any at 0.9: {}", a[1]);
         assert_eq!(zoom_amount(0.2), 1.0);
         assert_eq!(zoom_amount(0.04), 1.0);
         assert_eq!(zoom_amount(f64::NAN), 0.0);
@@ -340,8 +340,8 @@ mod tests {
         assert_eq!((lo, hi), (0, 1));
         assert!((t - 0.5).abs() < 1e-6);
         // Exactly on a level: that level, nothing over it.
-        let (lo, _, t) = blur_mix(2.0 / 3.0, 3);
-        assert_eq!(lo, 2);
+        let (lo, _, t) = blur_mix(0.5, 2);
+        assert_eq!(lo, 1);
         assert!(t.abs() < 1e-6);
         // All the way and beyond: the most blurred level alone.
         assert_eq!(blur_mix(1.0, 3), (3, 3, 0.0));

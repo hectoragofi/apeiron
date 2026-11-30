@@ -406,7 +406,7 @@ mod tests {
         let shown = |g, n: usize| (0..n).filter(|&i| frame(g, i as f32 / n as f32).dots[0].is_some()).count() as f32 / n as f32;
         assert!(shown(Gesture::Tap4, 1000) < 0.15);
         let two = shown(Gesture::DoubleClick, 1000);
-        assert!(two > 0.15 && two < 0.3, "{two}");
+        assert!((0.15..0.3).contains(&two), "{two}");
     }
 
     #[test]
