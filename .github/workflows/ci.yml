@@ -1,10 +1,16 @@
 name: CI
 
-# Lints and tests every pull request and every push to main.
+# Lints, tests and builds every push on every branch (pull requests show it),
+# and keeps the release exe as an artifact so builds never have to run
+# locally.
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: ['**']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
@@ -17,3 +23,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apeiron-${{ github.sha }}
+          path: target/release/apeiron.exe
+          retention-days: 14
