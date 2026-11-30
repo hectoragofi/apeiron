@@ -411,8 +411,8 @@ mod tests {
 
     #[test]
     fn grid_takes_the_nearest_point_on_free_axes() {
-        assert_eq!(to_grid((50.0, 70.0, 300.0, 200.0), 48.0, (true, true)), (-2.0, 26.0));
-        assert_eq!(to_grid((50.0, 70.0, 300.0, 200.0), 48.0, (false, true)), (0.0, 26.0));
+        assert_eq!(to_grid((50.0, 70.0, 300.0, 200.0), 48.0, (true, true)), (-2.0, -22.0));
+        assert_eq!(to_grid((50.0, 70.0, 300.0, 200.0), 48.0, (false, true)), (0.0, -22.0));
         assert_eq!(to_grid((-50.0, 96.0, 300.0, 200.0), 48.0, (true, true)), (2.0, 0.0));
     }
 }
