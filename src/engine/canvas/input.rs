@@ -88,16 +88,6 @@ pub(super) struct Touch {
     app: bool,
 }
 
-/// Who two or three fingers belong to, frame by frame.
-#[derive(Clone, Copy, PartialEq)]
-enum Role {
-    Nobody,
-    /// The canvas: they pan and pinch it.
-    Canvas,
-    /// Over a window at 1:1: the app's, unless they pinch out.
-    Watch,
-}
-
 impl Canvas {
     // ---- touchpad ----------------------------------------------------------
 
@@ -130,84 +120,57 @@ impl Canvas {
         }
     }
 
-    /// The canvas scheme: two fingers scroll and pinch the canvas wherever
-    /// it shows (over a window at 1:1 they're the app's, unless they pinch
-    /// out), three do so from anywhere if that's on, and four drag it from
-    /// anywhere, pinch it, or spread for Show Desktop.
+    /// The canvas scheme: two fingers are always the app's (scroll and
+    /// pinch untouched), three drag and pinch the canvas from anywhere, and
+    /// four swipe (each direction does what it's set to; up opens the
+    /// overview by default), tap, or spread for Show Desktop.
     fn canvas_fingers(&mut self, fingers: &[Contact], now: Instant) {
         let n = fingers.len();
-        let cfg = self.cfg();
+        mouse::set_pinch_guard(mouse::GUARD_OFF);
         if n >= 4 && !self.touch.four {
             self.touch.four = true;
             self.touch.ours = !wins::os_four_finger();
             if self.touch.ours {
-                // Fingers that landed first carry on into the four-finger
-                // gesture (it decides again with the new finger).
-                self.gesture.level = true;
+                // Three fingers landing first may have started a move: glide
+                // back from it so the swipe's own animation starts smoothly.
+                if self.shown && !self.overview && self.anim.is_none() {
+                    let (x, y) = self.origin;
+                    self.animate_to(x, y, 1.0, true, None);
+                }
+                self.swipe4 = Some(Swipe4 { start: centroid(fingers), n, done: false });
             } else {
                 // Windows' own: whatever fewer fingers started is undone.
                 self.abort_motion();
-                self.gesture = Gesture::default();
             }
+            self.gesture = Gesture::default();
         }
         if self.touch.four {
-            mouse::set_pinch_guard(mouse::GUARD_OFF);
+            // Fewer fingers stay ignored until every finger lifts.
             if n < 4 || !self.touch.ours || self.touch.spent || self.paused {
-                // The first finger lifting lets go of the drag, flick and all.
-                if self.gesture.engaged {
-                    self.gesture_end();
-                }
-                self.gesture = Gesture::default();
                 return;
             }
-            self.drive(fingers, now, true);
+            // The tracker only tells a spread from a swipe here; it never
+            // moves the camera.
+            self.gesture.feed(now, fingers);
+            let swiped = self.swipe4.as_ref().is_some_and(|s| s.done);
+            if !swiped && self.gesture.kind == GestureKind::Zoom && self.gesture.opened == Some(true) {
+                // Thumb and fingers spreading apart: Show Desktop, once.
+                self.touch.spent = true;
+                self.gesture = Gesture::default();
+                self.run_gesture(GestureAction::ShowDesktop);
+                return;
+            }
+            self.four_finger_swipe(fingers);
             return;
         }
-        let role = match n {
-            3 if cfg.three_finger => Role::Canvas,
-            2 if !cfg.two_finger_canvas || self.touch.app => Role::Nobody,
-            // Over a picture in picture tile two fingers resize it.
-            2 if !self.gesture.engaged && self.cursor_on_pip() => Role::Nobody,
-            2 if self.gesture.engaged || (self.overview && self.shown) || self.cursor_on_canvas() => Role::Canvas,
-            2 => Role::Watch,
-            _ => Role::Nobody,
-        };
-        if role == Role::Nobody || self.paused {
-            mouse::set_pinch_guard(mouse::GUARD_OFF);
+        if n != 3 || !self.cfg().three_finger || self.paused {
             if self.gesture.engaged {
                 self.gesture_end();
             }
             self.gesture = Gesture::default();
             return;
         }
-        if role == Role::Watch {
-            return self.watch(fingers, now);
-        }
-        // A pinch the canvas took from an app stays the canvas's.
-        mouse::set_pinch_guard(if n == 2 && self.gesture.engaged { mouse::GUARD_OWN } else { mouse::GUARD_OFF });
-        self.drive(fingers, now, false);
-    }
-
-    /// Two fingers over a window at 1:1: left to the app (its scroll, its
-    /// own zoom in) unless they pinch out, which zooms out to the canvas.
-    /// Meanwhile the mouse hook holds back the app's pinch out.
-    fn watch(&mut self, fingers: &[Contact], now: Instant) {
-        mouse::set_pinch_guard(mouse::GUARD_WATCH);
-        let motion = self.gesture.feed(now, fingers);
-        if self.gesture.kind == GestureKind::Undecided {
-            return;
-        }
-        match motion {
-            Some(Motion::Zoom(f)) if f < 1.0 => {
-                self.take_over();
-                self.apply_motion(motion);
-            }
-            _ => {
-                self.touch.app = true;
-                self.gesture = Gesture::default();
-                mouse::set_pinch_guard(mouse::GUARD_OFF);
-            }
-        }
+        self.drive(fingers, now);
     }
 
     /// The mouse hook held back an app's pinch out under watched fingers:
@@ -224,21 +187,10 @@ impl Canvas {
     }
 
     /// Fingers that move the canvas: decided, they own the camera.
-    fn drive(&mut self, fingers: &[Contact], now: Instant, four: bool) {
+    fn drive(&mut self, fingers: &[Contact], now: Instant) {
         let was = self.gesture.kind;
         let motion = self.gesture.feed(now, fingers);
         if was == GestureKind::Undecided && self.gesture.kind != GestureKind::Undecided {
-            if four && self.gesture.kind == GestureKind::Zoom && self.gesture.opened == Some(true) {
-                // Thumb and fingers spreading apart: Show Desktop, once.
-                self.touch.spent = true;
-                self.gesture = Gesture::default();
-                if self.shown && !self.overview && self.anim.is_none() {
-                    let (x, y) = self.origin;
-                    self.animate_to(x, y, 1.0, true, None);
-                }
-                self.run_gesture(GestureAction::ShowDesktop);
-                return;
-            }
             self.take_over();
         }
         self.apply_motion(motion);
@@ -312,7 +264,7 @@ impl Canvas {
             self.gesture = Gesture::default();
             return;
         }
-        self.drive(fingers, now, false);
+        self.drive(fingers, now);
     }
 
     /// A four-finger swipe does what it's set to in Settings (by default:

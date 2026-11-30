@@ -18,15 +18,15 @@
 
 ---
 
-*Apeiron* is Greek for "the boundless". Your screen becomes a window onto an endless plane. Lay apps out side by side, glide between them with two or four fingers, zoom out to see everything at once.
+*Apeiron* is Greek for "the boundless". Your screen becomes a window onto an endless plane. Lay apps out side by side, glide between them with three fingers, zoom out to see everything at once.
 
 ## Gestures
 
 | | |
 |---|---|
-| **Two-finger scroll** | Pan, over the desktop and anywhere in the overview (over a window at 1:1 the app scrolls) |
-| **Pinch** | Zoom around the cursor; pinch in over a window to step into it, pinch out over one to see the canvas |
-| **Four-finger drag** | Pan from anywhere, even over a window |
+| **Three-finger drag** | Pan from anywhere, even over a window (two fingers always stay the app's scroll and pinch) |
+| **Three-finger pinch** | Zoom around the cursor |
+| **Four-finger swipe up / down** | Overview / back in (each direction can be set in Settings) |
 | **Four-finger tap** | Overview; tap again to step back into the window you came from |
 | **Four-finger spread** (thumb and three fingers apart) | Show Desktop |
 | **Click a window** (zoomed out) | Step into it where it is |
@@ -36,7 +36,7 @@
 | **Hover a window** (zoomed out) | Type into it without leaving the overview |
 | **Esc** (zoomed out) | Back to where you started |
 
-The older three-finger scheme (three fingers pan and pinch from anywhere, four-finger swipes do what you set) is still there: **Settings › Touchpad › Style › Classic**.
+The older scheme (where two fingers can also pan over the empty desktop) is still there: **Settings › Touchpad › Style › Classic**.
 
 ## Mouse
 

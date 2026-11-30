@@ -13,14 +13,10 @@ use crate::settings::Settings;
 /// A touchpad gesture the manual acts out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gesture {
-    /// Two fingers sliding together.
-    Scroll2,
-    /// Two fingers pinching together (zoom out).
-    Pinch,
-    /// Two fingers spreading over a window, which grows to fill the pad.
-    PinchInto,
-    /// Four fingers sliding together.
-    Drag4,
+    /// Three fingers sliding together.
+    Drag3,
+    /// Four fingers sliding up together.
+    Up4,
     /// Four fingers down and up at once.
     Tap4,
     /// Thumb and three fingers spreading apart.
@@ -158,15 +154,13 @@ pub const MANUAL: &[Chapter] = &[
     },
     Chapter {
         title: "Gestures",
-        intro: "On a precision touchpad, with the Canvas style (Settings › Touchpad › Style). Four-finger gestures reach Apeiron once Windows' own are off: Settings › Bluetooth & devices › Touchpad › Four-finger gestures › Nothing, or turn on takeover mode.",
+        intro: "On a precision touchpad, with the Canvas style (Settings › Touchpad › Style). Two fingers always stay the app's: scrolling and pinching work as usual. Three- and four-finger gestures reach Apeiron once Windows' own are off: Settings › Bluetooth & devices › Touchpad › Three- and Four-finger gestures › Nothing, or turn on takeover mode.",
         entries: &[
-            gesture("Two-finger scroll", "Pans the canvas over the empty desktop and anywhere in the overview. Over a window at 1:1 the app scrolls as usual.", Gesture::Scroll2),
-            gesture("Pinch", "Zooms out, and back in, around your fingers. Over a window at 1:1, pinching out leaves the app and zooms out to the canvas.", Gesture::Pinch),
-            gesture("Pinch in over a window", "Steps into that window at 1:1.", Gesture::PinchInto),
-            gesture("Four-finger drag", "Pans from anywhere, even over a window.", Gesture::Drag4),
+            gesture("Three-finger drag", "Pans the canvas from anywhere, even over a window. Pinching three fingers zooms around the cursor.", Gesture::Drag3),
+            gesture("Four-finger swipe up", "Opens the overview; swipe down to go back in. Every direction can be set in Settings › Touchpad.", Gesture::Up4),
             gesture("Four-finger tap", "Opens the overview. Tap again to step back into the window you came from.", Gesture::Tap4),
             gesture("Spread thumb and three fingers", "Show Desktop: the camera flies to your desktop files at 1:1. Do it again to fly back.", Gesture::Spread4),
-            text("The Classic style", "Settings › Touchpad › Style › Classic brings back the older scheme: three fingers pan and pinch from anywhere, and four-finger swipes do what you set them to."),
+            text("The Classic style", "Settings › Touchpad › Style › Classic brings back the older scheme, where two fingers can also pan over the empty desktop."),
         ],
     },
     Chapter {
@@ -342,6 +336,9 @@ fn dot(x: f32, y: f32, alpha: f32) -> Option<Dot> {
 /// Where four fingers rest, side by side: (x, y) in pad units.
 const FOUR: [(f32, f32); 4] = [(0.31, 0.58), (0.44, 0.47), (0.57, 0.45), (0.7, 0.52)];
 
+/// Where three fingers rest, side by side.
+const THREE: [(f32, f32); 3] = [(0.37, 0.55), (0.5, 0.46), (0.63, 0.5)];
+
 /// The pad at `t` (0 to 1, one loop) of gesture `g`.
 pub fn frame(g: Gesture, t: f32) -> Frame {
     let t = t.clamp(0.0, 1.0);
@@ -349,25 +346,16 @@ pub fn frame(g: Gesture, t: f32) -> Frame {
     let m = phase(t, 0.16, 0.7);
     let mut f = Frame::default();
     match g {
-        Gesture::Scroll2 => {
-            let y = lerp(0.7, 0.32, m);
-            f.dots = [dot(0.43, y, a), dot(0.57, y - 0.03, a), None, None];
-        }
-        Gesture::Pinch => {
-            let d = lerp(0.24, 0.07, m);
-            f.dots = [dot(0.5 - d, 0.5 + d * 0.7, a), dot(0.5 + d, 0.5 - d * 0.7, a), None, None];
-        }
-        Gesture::PinchInto => {
-            let d = lerp(0.07, 0.24, m);
-            f.dots = [dot(0.5 - d, 0.5 + d * 0.7, a), dot(0.5 + d, 0.5 - d * 0.7, a), None, None];
-            let w = lerp(0.36, 0.92, m);
-            let h = lerp(0.36, 0.9, m);
-            f.window = Some(Rect { x: 0.5 - w / 2.0, y: 0.5 - h / 2.0, w, h, alpha: 1.0 - phase(t, 0.86, 0.98) });
-        }
-        Gesture::Drag4 => {
+        Gesture::Drag3 => {
             let dx = lerp(-0.13, 0.13, m);
-            for (d, (x, y)) in f.dots.iter_mut().zip(FOUR) {
+            for (d, (x, y)) in f.dots.iter_mut().zip(THREE) {
                 *d = dot(x + dx, y, a);
+            }
+        }
+        Gesture::Up4 => {
+            let dy = lerp(0.12, -0.14, m);
+            for (d, (x, y)) in f.dots.iter_mut().zip(FOUR) {
+                *d = dot(x, y + dy, a);
             }
         }
         Gesture::Tap4 => {
@@ -413,11 +401,9 @@ pub fn frame(g: Gesture, t: f32) -> Frame {
 mod tests {
     use super::*;
 
-    const ALL: [Gesture; 8] = [
-        Gesture::Scroll2,
-        Gesture::Pinch,
-        Gesture::PinchInto,
-        Gesture::Drag4,
+    const ALL: [Gesture; 6] = [
+        Gesture::Drag3,
+        Gesture::Up4,
         Gesture::Tap4,
         Gesture::Spread4,
         Gesture::Click,
@@ -439,18 +425,6 @@ mod tests {
                 assert!(frame(g, t).dots.iter().flatten().all(|d| d.alpha < 0.01), "{g:?} at {t}");
             }
         }
-    }
-
-    #[test]
-    fn pinch_closes_and_spread_opens() {
-        let gap = |f: Frame| {
-            let (a, b) = (f.dots[0].unwrap(), f.dots[1].unwrap());
-            ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
-        };
-        assert!(gap(frame(Gesture::Pinch, 0.7)) < gap(frame(Gesture::Pinch, 0.2)));
-        assert!(gap(frame(Gesture::PinchInto, 0.7)) > gap(frame(Gesture::PinchInto, 0.2)));
-        let w = |t| frame(Gesture::PinchInto, t).window.unwrap().w;
-        assert!(w(0.7) > w(0.2));
     }
 
     #[test]
