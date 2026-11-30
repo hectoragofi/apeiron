@@ -8,6 +8,8 @@ use std::sync::Once;
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::placement::Place;
+
 /// Anything added here must keep a serde default so old files still load.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -141,6 +143,33 @@ pub struct Settings {
     /// Shrinks the window in front into a live tile in a screen corner (or
     /// brings the newest tile back when there's none).
     pub key_pip: String,
+    // ---- Move & Resize keys and layout slots --------------------------------
+    /// Move & Resize: puts the window in front in a part of its screen (see
+    /// `engine::placement::Place`; `key_place` reads them by place).
+    pub key_place_left: String,
+    pub key_place_right: String,
+    pub key_place_top: String,
+    pub key_place_bottom: String,
+    pub key_place_top_left: String,
+    pub key_place_top_right: String,
+    pub key_place_bottom_left: String,
+    pub key_place_bottom_right: String,
+    pub key_place_first_third: String,
+    pub key_place_centre_third: String,
+    pub key_place_last_third: String,
+    pub key_place_first_two_thirds: String,
+    pub key_place_last_two_thirds: String,
+    pub key_place_full: String,
+    pub key_place_centre: String,
+    /// Saves the whole layout into the next free slot.
+    pub key_layout_save: String,
+    /// Its modifiers with 1 to 9 restore that slot; stored with the key 1.
+    pub key_layout_n: String,
+    /// Which default shortcuts the file was written with; older files get
+    /// the ones that moved (tab switching, find, tidy) brought up to date
+    /// once (see `migrate_keys`). Missing in a file means 0.
+    #[serde(default)]
+    pub keys_version: u32,
 }
 
 /// What a custom gesture does.
@@ -232,11 +261,12 @@ impl Default for Settings {
             window_snap: true,
             auto_update: true,
             key_overview: "Ctrl+Alt+Z".into(),
-            key_find: "Ctrl+Alt+F".into(),
-            key_tidy: "Ctrl+Alt+T".into(),
+            // F and T are Move & Resize thirds.
+            key_find: "Ctrl+Alt+S".into(),
+            key_tidy: "Ctrl+Alt+R".into(),
             key_quit: "Ctrl+Alt+Q".into(),
-            key_next_tab: "Ctrl+Alt+Right".into(),
-            key_prev_tab: "Ctrl+Alt+Left".into(),
+            key_next_tab: "Ctrl+Alt+PageDown".into(),
+            key_prev_tab: "Ctrl+Alt+PageUp".into(),
             key_tab_n: "Ctrl+Alt+1".into(),
             alt_tab: true,
             middle_pan: true,
@@ -263,7 +293,115 @@ impl Default for Settings {
             key_manual: "Ctrl+Alt+/".into(),
             // ---- picture in picture ----
             key_pip: "Ctrl+Alt+P".into(),
+
+            // ---- Move & Resize keys and layout slots ----------------------------
+            key_place_left: Place::Left.default_key().into(),
+            key_place_right: Place::Right.default_key().into(),
+            key_place_top: Place::Top.default_key().into(),
+            key_place_bottom: Place::Bottom.default_key().into(),
+            key_place_top_left: Place::TopLeft.default_key().into(),
+            key_place_top_right: Place::TopRight.default_key().into(),
+            key_place_bottom_left: Place::BottomLeft.default_key().into(),
+            key_place_bottom_right: Place::BottomRight.default_key().into(),
+            key_place_first_third: Place::FirstThird.default_key().into(),
+            key_place_centre_third: Place::CentreThird.default_key().into(),
+            key_place_last_third: Place::LastThird.default_key().into(),
+            key_place_first_two_thirds: Place::FirstTwoThirds.default_key().into(),
+            key_place_last_two_thirds: Place::LastTwoThirds.default_key().into(),
+            key_place_full: Place::Full.default_key().into(),
+            key_place_centre: Place::Centre.default_key().into(),
+            key_layout_save: "Ctrl+Alt+Shift+S".into(),
+            key_layout_n: "Ctrl+Alt+Shift+1".into(),
+            keys_version: KEYS_VERSION,
         }
+    }
+}
+
+/// The current default shortcuts' version (see `Settings::keys_version`).
+pub const KEYS_VERSION: u32 = 1;
+
+impl Settings {
+    /// The shortcut for a Move & Resize place.
+    pub fn key_place(&self, p: Place) -> &String {
+        match p {
+            Place::Left => &self.key_place_left,
+            Place::Right => &self.key_place_right,
+            Place::Top => &self.key_place_top,
+            Place::Bottom => &self.key_place_bottom,
+            Place::TopLeft => &self.key_place_top_left,
+            Place::TopRight => &self.key_place_top_right,
+            Place::BottomLeft => &self.key_place_bottom_left,
+            Place::BottomRight => &self.key_place_bottom_right,
+            Place::FirstThird => &self.key_place_first_third,
+            Place::CentreThird => &self.key_place_centre_third,
+            Place::LastThird => &self.key_place_last_third,
+            Place::FirstTwoThirds => &self.key_place_first_two_thirds,
+            Place::LastTwoThirds => &self.key_place_last_two_thirds,
+            Place::Full => &self.key_place_full,
+            Place::Centre => &self.key_place_centre,
+        }
+    }
+
+    pub fn key_place_mut(&mut self, p: Place) -> &mut String {
+        match p {
+            Place::Left => &mut self.key_place_left,
+            Place::Right => &mut self.key_place_right,
+            Place::Top => &mut self.key_place_top,
+            Place::Bottom => &mut self.key_place_bottom,
+            Place::TopLeft => &mut self.key_place_top_left,
+            Place::TopRight => &mut self.key_place_top_right,
+            Place::BottomLeft => &mut self.key_place_bottom_left,
+            Place::BottomRight => &mut self.key_place_bottom_right,
+            Place::FirstThird => &mut self.key_place_first_third,
+            Place::CentreThird => &mut self.key_place_centre_third,
+            Place::LastThird => &mut self.key_place_last_third,
+            Place::FirstTwoThirds => &mut self.key_place_first_two_thirds,
+            Place::LastTwoThirds => &mut self.key_place_last_two_thirds,
+            Place::Full => &mut self.key_place_full,
+            Place::Centre => &mut self.key_place_centre,
+        }
+    }
+
+    /// A file written before the Move & Resize keys: shortcuts still on
+    /// their old defaults move to the new ones (Ctrl+Alt+Left/Right now
+    /// place windows, F and T are thirds), and a place whose key the user
+    /// gave to something else is left unbound rather than fighting it.
+    fn migrate_keys(mut self) -> Settings {
+        if self.keys_version >= KEYS_VERSION {
+            return self;
+        }
+        let d = Settings::default();
+        let moved = [
+            (&mut self.key_next_tab, "Ctrl+Alt+Right", &d.key_next_tab),
+            (&mut self.key_prev_tab, "Ctrl+Alt+Left", &d.key_prev_tab),
+            (&mut self.key_find, "Ctrl+Alt+F", &d.key_find),
+            (&mut self.key_tidy, "Ctrl+Alt+T", &d.key_tidy),
+        ];
+        for (field, old, new) in moved {
+            if crate::hotkey::normalized(field) == old {
+                *field = new.clone();
+            }
+        }
+        let mut taken: Vec<String> = [
+            &self.key_overview,
+            &self.key_find,
+            &self.key_tidy,
+            &self.key_quit,
+            &self.key_next_tab,
+            &self.key_prev_tab,
+        ]
+        .iter()
+        .map(|k| crate::hotkey::normalized(k))
+        .collect();
+        taken.extend((1..=9).map(|n| crate::hotkey::with_key(&self.key_tab_n, &n.to_string())));
+        for p in Place::ALL {
+            let k = self.key_place_mut(p);
+            if taken.contains(k) {
+                k.clear();
+            }
+        }
+        self.keys_version = KEYS_VERSION;
+        self
     }
 }
 
@@ -383,7 +521,7 @@ impl Settings {
     /// Unreadable files fall back to the defaults; out-of-range values are
     /// pulled back into range.
     pub fn from_json(s: &str) -> Settings {
-        serde_json::from_str::<Settings>(s).map(Settings::sanitized).unwrap_or_default()
+        serde_json::from_str::<Settings>(s).map(|s| s.migrate_keys().sanitized()).unwrap_or_default()
     }
 
     pub fn to_json(&self) -> String {
@@ -415,6 +553,23 @@ impl Settings {
             key_settings: crate::hotkey::normalized(&self.key_settings),
             key_manual: crate::hotkey::normalized(&self.key_manual),
             key_pip: crate::hotkey::normalized(&self.key_pip),
+            key_place_left: crate::hotkey::normalized(&self.key_place_left),
+            key_place_right: crate::hotkey::normalized(&self.key_place_right),
+            key_place_top: crate::hotkey::normalized(&self.key_place_top),
+            key_place_bottom: crate::hotkey::normalized(&self.key_place_bottom),
+            key_place_top_left: crate::hotkey::normalized(&self.key_place_top_left),
+            key_place_top_right: crate::hotkey::normalized(&self.key_place_top_right),
+            key_place_bottom_left: crate::hotkey::normalized(&self.key_place_bottom_left),
+            key_place_bottom_right: crate::hotkey::normalized(&self.key_place_bottom_right),
+            key_place_first_third: crate::hotkey::normalized(&self.key_place_first_third),
+            key_place_centre_third: crate::hotkey::normalized(&self.key_place_centre_third),
+            key_place_last_third: crate::hotkey::normalized(&self.key_place_last_third),
+            key_place_first_two_thirds: crate::hotkey::normalized(&self.key_place_first_two_thirds),
+            key_place_last_two_thirds: crate::hotkey::normalized(&self.key_place_last_two_thirds),
+            key_place_full: crate::hotkey::normalized(&self.key_place_full),
+            key_place_centre: crate::hotkey::normalized(&self.key_place_centre),
+            key_layout_save: crate::hotkey::normalized(&self.key_layout_save),
+            key_layout_n: crate::hotkey::with_key(&self.key_layout_n, "1"),
             ..self
         }
     }
@@ -492,6 +647,10 @@ mod tests {
             key_settings: String::new(),
             key_manual: "Ctrl+Alt+/".into(),
             key_pip: "Ctrl+Alt+F9".into(),
+            key_place_left: "Shift+Win+Left".into(),
+            key_place_centre: String::new(),
+            key_layout_n: "Shift+Win+1".into(),
+            ..Settings::default()
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&Settings::default().to_json()), Settings::default());
@@ -508,6 +667,42 @@ mod tests {
         assert_eq!(Settings::from_json("not json"), Settings::default());
         let s = Settings::from_json(r#"{ "pan_speed": -4, "flick": 9, "gap": 1e9, "parallax": 3 }"#);
         assert_eq!((s.pan_speed, s.flick, s.gap, s.parallax), (PAN_SPEED.min, FLICK.max, GAP.max, PARALLAX.max));
+    }
+
+    #[test]
+    fn old_default_keys_move_once() {
+        // Written before the Move & Resize keys, with the old defaults and
+        // one place's key already given to the overview.
+        let old = r#"{ "key_next_tab": "Ctrl+Alt+Right", "key_prev_tab": "Ctrl+Alt+Left", "key_find": "Ctrl+Alt+F",
+            "key_tidy": "Ctrl+Alt+T", "key_overview": "Ctrl+Alt+C" }"#;
+        let s = Settings::from_json(old);
+        let d = Settings::default();
+        assert_eq!((s.key_next_tab.as_str(), s.key_prev_tab.as_str()), ("Ctrl+Alt+PageDown", "Ctrl+Alt+PageUp"));
+        assert_eq!((&s.key_find, &s.key_tidy), (&d.key_find, &d.key_tidy));
+        assert_eq!(s.key_place_centre, "");
+        assert_eq!(s.key_place_left, "Ctrl+Alt+Left");
+        assert_eq!(s.keys_version, KEYS_VERSION);
+        // Chosen again later, they stay.
+        let mut again = s.clone();
+        again.key_next_tab = "Ctrl+Alt+Right".into();
+        assert_eq!(Settings::from_json(&again.to_json()).key_next_tab, "Ctrl+Alt+Right");
+        // Custom keys from back then are left alone.
+        let s = Settings::from_json(r#"{ "key_next_tab": "Win+Shift+N" }"#);
+        assert_eq!(s.key_next_tab, "Shift+Win+N");
+    }
+
+    #[test]
+    fn default_keys_never_clash() {
+        let s = Settings::default();
+        let mut keys: Vec<String> = Place::ALL.iter().map(|&p| s.key_place(p).clone()).collect();
+        keys.extend([&s.key_overview, &s.key_find, &s.key_tidy, &s.key_quit, &s.key_next_tab, &s.key_prev_tab, &s.key_layout_save].into_iter().cloned());
+        keys.extend((1..=9).map(|n| crate::hotkey::with_key(&s.key_tab_n, &n.to_string())));
+        keys.extend((1..=9).map(|n| crate::hotkey::with_key(&s.key_layout_n, &n.to_string())));
+        let n = keys.len();
+        assert!(keys.iter().all(|k| crate::hotkey::parse(k).is_some()), "{keys:?}");
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
     }
 
     #[test]

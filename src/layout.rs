@@ -253,16 +253,21 @@ pub fn match_tabs(want: &[Vec<Option<WinKey>>], keys: &[WinKey], loose: &[bool])
 /// Matches each key to a distinct saved entry: exact matches first, then
 /// exe + class for the rest, each taking the first unclaimed entry.
 fn assign(saved: &[Entry], keys: &[WinKey]) -> Vec<Option<usize>> {
+    assign_by(saved, |e| &e.key, keys)
+}
+
+/// `assign` for anything that carries a `WinKey` (`key` reads it).
+pub fn assign_by<T>(saved: &[T], key: impl Fn(&T) -> &WinKey, keys: &[WinKey]) -> Vec<Option<usize>> {
     let mut claimed = vec![false; saved.len()];
     let mut out = vec![None; keys.len()];
     let passes: [fn(&WinKey, &WinKey) -> bool; 2] =
         [|a, b| a == b, |a, b| a.exe == b.exe && a.class == b.class];
     for same in passes {
-        for (key, slot) in keys.iter().zip(out.iter_mut()) {
+        for (k, slot) in keys.iter().zip(out.iter_mut()) {
             if slot.is_some() {
                 continue;
             }
-            if let Some(i) = (0..saved.len()).find(|&i| !claimed[i] && same(&saved[i].key, key)) {
+            if let Some(i) = (0..saved.len()).find(|&i| !claimed[i] && same(key(&saved[i]), k)) {
                 claimed[i] = true;
                 *slot = Some(i);
             }

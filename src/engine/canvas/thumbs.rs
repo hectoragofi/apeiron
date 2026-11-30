@@ -52,6 +52,7 @@ impl Canvas {
             }
             self.focused = Some(h.0 as isize);
         }
+        self.place_pending();
     }
 
     /// Show the overlay with thumbnails standing in for the real windows.

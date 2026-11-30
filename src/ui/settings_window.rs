@@ -1,6 +1,6 @@
 //! The settings window, opened from the tray: a sidebar of pages (General,
-//! Touchpad, Keyboard, Canvas, Background, Smart camera, How to use,
-//! About), each a few labelled groups of controls that apply the moment
+//! Touchpad, Keyboard, Canvas, Background, Smart camera, Layouts, How to
+//! use, About), each a few labelled groups of controls that apply the moment
 //! they change. Only one window is ever open.
 
 mod background;
@@ -20,8 +20,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
 
 use super::theme;
+use crate::engine::placement::Place;
 use crate::hotkey;
 use crate::settings::{self, GestureAction, Limits, Settings};
+use crate::slots::{self as layout_slots, Slots};
 use crate::shared::{Command, EngineHandle, Shared};
 
 const SIDEBAR: u32 = 0x16171b;
@@ -76,6 +78,7 @@ fn open_on(cx: &mut App, shared: &Shared, engine: &EngineHandle, page: Option<Pa
             record_hint: false,
             layout_reset: false,
             thumbs: HashMap::new(),
+            slots: Slots::load(),
         });
         window.focus(&view.read(cx).focus);
         view
@@ -119,6 +122,16 @@ fn dark_caption(window: &mut Window) {
     }
 }
 
+/// The saved layouts changed: an open window shows them again.
+pub fn refresh(cx: &mut App) {
+    if let Some(&Open(handle)) = cx.try_global::<Open>() {
+        let _ = handle.update(cx, |view, _, cx| {
+            view.slots = Slots::load();
+            cx.notify();
+        });
+    }
+}
+
 fn preview_page() -> Page {
     #[cfg(debug_assertions)]
     if let Ok(name) = std::env::var("APEIRON_PAGE") {
@@ -140,10 +153,11 @@ enum Page {
     About,
     Background,
     Manual,
+    Layouts,
 }
 
 impl Page {
-    const ALL: [Page; 9] = [
+    const ALL: [Page; 10] = [
         Page::General,
         Page::Touchpad,
         Page::Mouse,
@@ -151,6 +165,7 @@ impl Page {
         Page::Canvas,
         Page::Background,
         Page::Camera,
+        Page::Layouts,
         Page::Manual,
         Page::About,
     ];
@@ -166,6 +181,7 @@ impl Page {
             Page::About => "About",
             Page::Background => "Background",
             Page::Manual => "How to use",
+            Page::Layouts => "Layouts",
         }
     }
 
@@ -180,6 +196,7 @@ impl Page {
             Page::About => "\u{E946}",
             Page::Background => "\u{E771}",
             Page::Manual => "\u{E897}",
+            Page::Layouts => "\u{E8A9}",
         }
     }
 
@@ -194,6 +211,7 @@ impl Page {
             Page::About => "",
             Page::Background => "What's behind your windows, and how it softens as you zoom out.",
             Page::Manual => "Everything Apeiron does, at a glance.",
+            Page::Layouts => "Save the whole arrangement of windows and put it back later, apps and all.",
         }
     }
 }
@@ -211,10 +229,15 @@ enum Key {
     Settings,
     Manual,
     Pip,
+    /// Move & Resize.
+    Place(Place),
+    LayoutSave,
+    LayoutN,
 }
 
 impl Key {
-    const ALL: [Key; 10] = [
+    /// The Keyboard page's general shortcuts.
+    const GENERAL: [Key; 10] = [
         Key::Overview,
         Key::Find,
         Key::Tidy,
@@ -226,25 +249,34 @@ impl Key {
         Key::Manual,
         Key::Pip,
     ];
+    const LAYOUTS: [Key; 2] = [Key::LayoutSave, Key::LayoutN];
 
-    fn field(self) -> fn(&mut Settings) -> &mut String {
+    /// Every rebindable shortcut.
+    fn all() -> impl Iterator<Item = Key> {
+        Key::GENERAL.into_iter().chain(Place::ALL.map(Key::Place)).chain(Key::LAYOUTS)
+    }
+
+    fn field(self, s: &mut Settings) -> &mut String {
         match self {
-            Key::Overview => |s| &mut s.key_overview,
-            Key::Find => |s| &mut s.key_find,
-            Key::Tidy => |s| &mut s.key_tidy,
-            Key::Quit => |s| &mut s.key_quit,
-            Key::NextTab => |s| &mut s.key_next_tab,
-            Key::PrevTab => |s| &mut s.key_prev_tab,
-            Key::TabN => |s| &mut s.key_tab_n,
-            Key::Settings => |s| &mut s.key_settings,
-            Key::Manual => |s| &mut s.key_manual,
-            Key::Pip => |s| &mut s.key_pip,
+            Key::Overview => &mut s.key_overview,
+            Key::Find => &mut s.key_find,
+            Key::Tidy => &mut s.key_tidy,
+            Key::Quit => &mut s.key_quit,
+            Key::NextTab => &mut s.key_next_tab,
+            Key::PrevTab => &mut s.key_prev_tab,
+            Key::TabN => &mut s.key_tab_n,
+            Key::Settings => &mut s.key_settings,
+            Key::Manual => &mut s.key_manual,
+            Key::Pip => &mut s.key_pip,
+            Key::Place(p) => s.key_place_mut(p),
+            Key::LayoutSave => &mut s.key_layout_save,
+            Key::LayoutN => &mut s.key_layout_n,
         }
     }
 
     fn get(self, s: &Settings) -> String {
         let mut s = s.clone();
-        (self.field())(&mut s).clone()
+        self.field(&mut s).clone()
     }
 
     fn id(self) -> &'static str {
@@ -259,6 +291,9 @@ impl Key {
             Key::Settings => "key_settings",
             Key::Manual => "key_manual",
             Key::Pip => "key_pip",
+            Key::Place(p) => p.id(),
+            Key::LayoutSave => "key_layout_save",
+            Key::LayoutN => "key_layout_n",
         }
     }
 
@@ -274,6 +309,9 @@ impl Key {
             Key::Settings => "Settings",
             Key::Manual => "How to use",
             Key::Pip => "Picture in Picture",
+            Key::Place(p) => p.label(),
+            Key::LayoutSave => "Save layout",
+            Key::LayoutN => "Restore layout 1 to 9",
         }
     }
 
@@ -286,6 +324,9 @@ impl Key {
             Key::NextTab => "In the tab group in front, wrapping around.",
             Key::PrevTab => "In the tab group in front, wrapping around.",
             Key::TabN => "These keys with 1 to 9 pick that tab in the group in front; 9 is the last.",
+            Key::Place(p) => p.hint(),
+            Key::LayoutSave => "Into the next free slot; with all nine taken, over the oldest.",
+            Key::LayoutN => "These keys with 1 to 9 put that saved layout back.",
             Key::Settings => "Opens this window.",
             Key::Manual => "Opens the How to use page: every gesture and key.",
             Key::Pip => "Shrinks the window in front into a live tile in a corner, or brings the last one back.",
@@ -295,7 +336,7 @@ impl Key {
     /// The key caps to draw: tab N's stand for nine shortcuts.
     fn caps(self, combo: &str) -> Vec<String> {
         let mut caps = hotkey::caps(combo);
-        if self == Key::TabN {
+        if matches!(self, Key::TabN | Key::LayoutN) {
             if let Some(last) = caps.last_mut() {
                 *last = "1\u{2013}9".into();
             }
@@ -319,6 +360,8 @@ struct SettingsView {
     layout_reset: bool,
     /// Small previews of background pictures, made off the UI thread.
     thumbs: HashMap<PathBuf, Thumb>,
+    /// The saved layout slots, as last read.
+    slots: Slots,
 }
 
 /// A background picture's preview.
@@ -411,20 +454,20 @@ impl SettingsView {
         match k.key.as_str() {
             "escape" if bare => self.stop_recording(cx),
             "backspace" | "delete" if bare => {
-                self.apply(cx, |s| (key.field())(s).clear());
+                self.apply(cx, |s| key.field(s).clear());
                 self.stop_recording(cx);
             }
             name => match hotkey::from_press(name, m.control, m.alt, m.shift, m.platform) {
                 Some(combo) => {
                     self.apply(cx, |s| {
                         // One shortcut per action: whatever had it lets go.
-                        for other in Key::ALL {
-                            let f = (other.field())(s);
+                        for other in Key::all() {
+                            let f = other.field(s);
                             if *f == combo {
                                 f.clear();
                             }
                         }
-                        *(key.field())(s) = combo;
+                        *key.field(s) = combo;
                     });
                     self.stop_recording(cx);
                 }
@@ -690,13 +733,13 @@ impl SettingsView {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let default = key.get(&Settings::default());
                         this.apply(cx, |s| {
-                            for other in Key::ALL {
-                                let f = (other.field())(s);
+                            for other in Key::all() {
+                                let f = other.field(s);
                                 if *f == default {
                                     f.clear();
                                 }
                             }
-                            *(key.field())(s) = default;
+                            *key.field(s) = default;
                         });
                     }))
                     .child("\u{E7A7}")
@@ -707,7 +750,7 @@ impl SettingsView {
 
     fn button(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         text: &'static str,
         on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -886,11 +929,15 @@ impl SettingsView {
 
     fn keyboard(&mut self, s: &Settings, cx: &mut Context<Self>) -> Vec<Div> {
         let taken = self.shared.hotkeys_taken.read().map(|t| t.clone()).unwrap_or_default();
-        let shortcuts = Key::ALL.into_iter().map(|k| self.shortcut(k, s, &taken, cx)).collect();
+        let shortcuts = Key::GENERAL.into_iter().map(|k| self.shortcut(k, s, &taken, cx)).collect();
+        let places = Place::ALL.into_iter().map(|p| self.shortcut(Key::Place(p), s, &taken, cx)).collect();
         vec![
             section("Shortcuts"),
             note("Click a shortcut, then press the new keys. Backspace clears it, Esc cancels."),
             card(shortcuts),
+            section("Move & Resize"),
+            note("Puts the window in front in part of the screen it's on, edge to edge. In the overview, the camera steps into it first."),
+            card(places),
             section("Window switcher"),
             card(vec![self.toggle(
                 "alt_tab",
@@ -1093,6 +1140,69 @@ impl SettingsView {
         ]
     }
 
+    fn layouts(&mut self, s: &Settings, cx: &mut Context<Self>) -> Vec<Div> {
+        let taken = self.shared.hotkeys_taken.read().map(|t| t.clone()).unwrap_or_default();
+        let keys = Key::LAYOUTS.into_iter().map(|k| self.shortcut(k, s, &taken, cx)).collect();
+        let now = crate::layout::unix_now();
+        let rows = (1..=layout_slots::SLOTS)
+            .map(|n| {
+                let slot = self.slots.get(n);
+                let (name, hint): (SharedString, SharedString) = match slot {
+                    Some(sl) => {
+                        let count = sl.windows.len();
+                        let windows = if count == 1 { "1 window".to_string() } else { format!("{count} windows") };
+                        (sl.name.clone().into(), format!("{windows} \u{00b7} saved {}", layout_slots::ago(sl.saved, now)).into())
+                    }
+                    None => ("Empty".into(), "".into()),
+                };
+                let saved = slot.is_some();
+                let label = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(cap(n.to_string()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(div().when(!saved, |d| d.text_color(theme::color(theme::TEXT_DIM))).child(name))
+                            .when(saved, |d| d.child(dim(hint).text_size(px(12.)))),
+                    );
+                let mut buttons = div().flex_none().flex().items_center().gap(px(6.));
+                if saved {
+                    buttons = buttons.child(self.button(("slot_restore", n as usize), "Restore", move |this, _| {
+                        this.engine.send(Command::RestoreSlot(n))
+                    }, cx));
+                }
+                buttons = buttons.child(self.button(
+                    ("slot_save", n as usize),
+                    if saved { "Replace" } else { "Save here" },
+                    move |this, _| this.engine.send(Command::SaveSlot(Some(n))),
+                    cx,
+                ));
+                if saved {
+                    buttons = buttons.child(self.button(("slot_delete", n as usize), "Delete", move |this, _| {
+                        this.engine.send(Command::DeleteSlot(n))
+                    }, cx));
+                }
+                div().flex().items_center().gap(px(16.)).px(px(16.)).py(px(10.)).min_h(px(52.)).child(label).child(buttons)
+            })
+            .collect();
+        vec![
+            section("Shortcuts"),
+            card(keys),
+            note("In the overview, with the pointer on empty canvas: Ctrl+S saves into the next free slot and 1 to 9 put a saved one back."),
+            section("Saved layouts"),
+            note("A layout keeps where the camera was and every window's spot, size and tabs. Apps closed since are started again and their windows go back in place."),
+            card(rows),
+        ]
+    }
+
     fn about(&mut self, cx: &mut Context<Self>) -> Vec<Div> {
         let data = settings::data_dir();
         let shown = SharedString::from(data.display().to_string());
@@ -1206,6 +1316,7 @@ impl Render for SettingsView {
             Page::About => self.about(cx),
             Page::Background => self.background_page(&s, cx),
             Page::Manual => self.manual(&s),
+            Page::Layouts => self.layouts(&s, cx),
         };
         let header = (page != Page::About).then(|| {
             div()

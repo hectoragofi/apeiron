@@ -280,6 +280,11 @@ pub enum Command {
     /// Left button down on the desktop (the background window), screen
     /// pixels: a desktop file, or empty canvas (`clicks` counts a double click).
     DeskPress { x: f64, y: f64, additive: bool, clicks: usize },
+    /// Saves the layout into slot 1 to 9, or with None the next free one.
+    SaveSlot(Option<u8>),
+    /// Puts the layout saved in this slot back.
+    RestoreSlot(u8),
+    DeleteSlot(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,6 +301,8 @@ pub enum UiEvent {
     Quit,
     /// The settings window, on its How to use page.
     OpenManual,
+    /// A layout slot was saved or deleted: the tray and settings list them.
+    LayoutsChanged,
 }
 
 /// A queued `Redraw` that no frame has picked up after this long is sent

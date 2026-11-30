@@ -20,6 +20,7 @@ mod safety;
 mod settings;
 mod shared;
 mod takeover;
+mod slots;
 mod tray;
 mod ui;
 mod update;

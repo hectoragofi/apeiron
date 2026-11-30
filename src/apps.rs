@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use windows::core::{HSTRING, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
     IEnumShellItems, IShellItem, SHGetKnownFolderItem, ShellExecuteW, BHID_EnumItems, FOLDERID_AppsFolder,
@@ -74,9 +74,16 @@ pub fn refresh(done: impl FnOnce() + Send + 'static) {
 /// Starts an app. Launching can wait on the shell, so it happens on a
 /// thread of its own.
 pub fn launch(target: String) {
+    launch_with(target, String::new());
+}
+
+/// `launch` with command-line arguments (none if empty).
+pub fn launch_with(target: String, args: String) {
     let spawned = std::thread::Builder::new().name("launch".into()).spawn(move || unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let r = ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(target.as_str()), None, None, SW_SHOWNORMAL);
+        let params = HSTRING::from(args.as_str());
+        let params = if args.is_empty() { PCWSTR::null() } else { PCWSTR(params.as_ptr()) };
+        let r = ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(target.as_str()), params, None, SW_SHOWNORMAL);
         // Anything above 32 is success.
         if r.0 as isize <= 32 {
             log!("couldn't launch {target} ({})", r.0 as isize);

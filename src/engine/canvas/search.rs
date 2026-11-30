@@ -297,6 +297,9 @@ impl Canvas {
             && self.live.is_none();
         let win = up && cfg.win_key_search && self.menu.is_none();
         keys::set_launcher_armed(typing, win, self.overlay);
+        let slot_keys =
+            up && self.hovered.is_none() && self.search.is_none() && self.menu.is_none() && self.drag.is_none() && self.live.is_none();
+        keys::set_slot_keys(slot_keys);
         if self.search.is_none() {
             keys::set_capturing(false);
         }
