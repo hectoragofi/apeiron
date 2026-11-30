@@ -1062,9 +1062,13 @@ impl Canvas {
 /// `v` (topmost first) with the entries marked `seen` moved in front of the
 /// rest, each group keeping its order.
 fn seen_first<T>(v: Vec<T>, seen: &[bool]) -> Vec<T> {
-    let (mut front, back): (Vec<(T, bool)>, Vec<(T, bool)>) = v.into_iter().zip(seen.iter().copied()).partition(|(_, s)| *s);
+    let mut front = Vec::with_capacity(v.len());
+    let mut back = Vec::new();
+    for (t, &s) in v.into_iter().zip(seen) {
+        if s { front.push(t) } else { back.push(t) }
+    }
     front.extend(back);
-    front.into_iter().map(|(t, _)| t).collect()
+    front
 }
 
 /// Overlap beyond a few pixels of shadow/border.
