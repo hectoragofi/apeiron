@@ -392,7 +392,7 @@ impl Canvas {
             // never redraw at the new size: park the real window on screen,
             // above the others (still under the overlay) until the next
             // commit puts it back.
-            let work = wins::primary_work();
+            let work = wins::monitor_work_at(p);
             let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
             unsafe {
                 let _ = SetWindowPos(w.hwnd, Some(HWND_TOP), work.left, work.top, 0, 0, flags);

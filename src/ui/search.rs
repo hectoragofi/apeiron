@@ -19,7 +19,7 @@ use gpui::{
 
 use super::canvas_view::win_bounds;
 use super::{labels, theme};
-use crate::shared::{AppInfo, Command, EngineHandle, SearchState, Snapshot, WinInfo};
+use crate::shared::{AppInfo, Command, EngineHandle, Monitor, SearchState, Snapshot, WinInfo};
 
 // Panel geometry, logical pixels.
 const PANEL_W: f64 = 560.0;
@@ -164,19 +164,21 @@ fn list_height(state: &SearchState) -> f64 {
     rows as f64 * ROW_H + LIST_PAD * 2.0
 }
 
-/// The search panel and the ring around the selected window, or None when
-/// not searching.
-pub fn render(snap: &Snapshot, engine: &EngineHandle, scale: f32) -> Option<AnyElement> {
+/// The search panel (when `show_panel` is true) and the ring around the
+/// selected window, or None when not searching.
+pub fn render(snap: &Snapshot, mon: Monitor, show_panel: bool, engine: &EngineHandle, scale: f32) -> Option<AnyElement> {
     let Some(state) = snap.search.as_ref() else {
         ACTIVE.set(false);
         QUERY.with(|q| q.borrow_mut().clear());
         return None;
     };
-    // Opening, or the engine typed into it (keys pressed before the panel
-    // had the keyboard): take its query over.
-    if !ACTIVE.replace(true) || SEED.get() != state.seed {
-        SEED.set(state.seed);
-        QUERY.with(|q| *q.borrow_mut() = state.query.clone());
+    if show_panel {
+        // Opening, or the engine typed into it (keys pressed before the panel
+        // had the keyboard): take its query over.
+        if !ACTIVE.replace(true) || SEED.get() != state.seed {
+            SEED.set(state.seed);
+            QUERY.with(|q| *q.borrow_mut() = state.query.clone());
+        }
     }
     // A hidden tab isn't on the canvas: its group's window is ringed.
     let selected = state.results.get(state.selected).and_then(|&id| {
@@ -184,35 +186,32 @@ pub fn render(snap: &Snapshot, engine: &EngineHandle, scale: f32) -> Option<AnyE
         snap.windows.iter().find(|w| w.id == id)
     });
 
-    let (l, t, r, _) = panel_rect(state, snap.screen_w, scale as f64);
-    let s = scale as f64;
-    let panel = div()
-        .absolute()
-        .left(px((l / s) as f32))
-        .top(px((t / s) as f32))
-        .w(px(((r - l) / s) as f32))
-        .flex()
-        .flex_col()
-        .rounded(px(14.))
-        .bg(theme::color_a(theme::PANEL))
-        .border_1()
-        .border_color(theme::color_a(theme::BORDER))
-        .shadow_lg()
-        .overflow_hidden()
-        // Clicks and scrolls on the panel stay off the canvas below it.
-        .occlude()
-        .child(if state.switcher { switcher_title() } else { field(&state.query, state.launcher) })
-        .when(list_height(state) > 0.0, |p| p.child(results(snap, state, engine)))
-        .child(footer(state));
-
-    Some(
-        div()
+    let mut root = div().absolute().size_full().children(selected.map(|w| ring(snap, w, mon, scale)));
+    if show_panel {
+        let (l, t, r, _) = panel_rect(state, mon.w as f64, scale as f64);
+        let s = scale as f64;
+        let panel = div()
             .absolute()
-            .size_full()
-            .children(selected.map(|w| ring(snap, w, scale)))
-            .child(super::motion::rise(panel, "searchpanel", super::motion::NORMAL, px((t / s) as f32), -8., 1.))
-            .into_any_element(),
-    )
+            .left(px((l / s) as f32))
+            .top(px((t / s) as f32))
+            .w(px(((r - l) / s) as f32))
+            .flex()
+            .flex_col()
+            .rounded(px(14.))
+            .bg(theme::color_a(theme::PANEL))
+            .border_1()
+            .border_color(theme::color_a(theme::BORDER))
+            .shadow_lg()
+            .overflow_hidden()
+            // Clicks and scrolls on the panel stay off the canvas below it.
+            .occlude()
+            .child(if state.switcher { switcher_title() } else { field(&state.query, state.launcher) })
+            .when(list_height(state) > 0.0, |p| p.child(results(snap, state, engine)))
+            .child(footer(state));
+        root = root.child(super::motion::rise(panel, "searchpanel", super::motion::NORMAL, px((t / s) as f32), -8., 1.));
+    }
+
+    Some(root.into_any_element())
 }
 
 fn switcher_title() -> Div {
@@ -413,8 +412,8 @@ fn footer(state: &SearchState) -> Div {
 const SELECTED_BG: u32 = (theme::ACCENT << 8) | 0x38;
 
 /// An accent ring just outside the window: the thumbnail covers its inside.
-fn ring(snap: &Snapshot, w: &WinInfo, scale: f32) -> AnyElement {
-    let b = win_bounds(snap, w, scale);
+fn ring(snap: &Snapshot, w: &WinInfo, mon: Monitor, scale: f32) -> AnyElement {
+    let b = win_bounds(snap, w, mon, scale);
     let out = px(5.);
     div()
         .absolute()

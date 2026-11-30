@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::WM_APP_MOUSE;
 use crate::settings::{GestureAction, Settings};
+use crate::shared::Monitor;
 
 /// `WM_APP_MOUSE` codes, in the low byte of `wparam`; `lparam` packs the
 /// point (x low, y high, signed 16 bits each).
@@ -74,6 +75,47 @@ static BACK_BOUND: AtomicBool = AtomicBool::new(false);
 static FORWARD_BOUND: AtomicBool = AtomicBool::new(false);
 /// Bit per bound corner, in `CORNER` order.
 static CORNERS: AtomicU8 = AtomicU8::new(0);
+const MAX_CORNERS: usize = 32;
+static CORNER_COUNT: AtomicU8 = AtomicU8::new(0);
+static CORNER_KIND: [AtomicU8; MAX_CORNERS] = [const { AtomicU8::new(0) }; MAX_CORNERS];
+static CORNER_XY: [AtomicI64; MAX_CORNERS] = [const { AtomicI64::new(0) }; MAX_CORNERS];
+
+/// Updates the precomputed outer hot corners for the current monitor layout.
+pub fn set_monitors(mons: &[Monitor]) {
+    let corners = outer_corners(mons);
+    let n = corners.len().min(MAX_CORNERS);
+    CORNER_COUNT.store(0, Ordering::Release);
+    IN_CORNER.store(0, Ordering::Release);
+    for (i, &(kind, x, y)) in corners.iter().take(n).enumerate() {
+        CORNER_KIND[i].store(kind, Ordering::Release);
+        let packed = ((x as u32 as u64) | ((y as u32 as u64) << 32)) as i64;
+        CORNER_XY[i].store(packed, Ordering::Release);
+    }
+    CORNER_COUNT.store(n as u8, Ordering::Release);
+}
+
+/// Outer corners `(kind, x, y)` of the monitor layout, skipping inner seams
+/// where two monitors meet. `kind`: 0=TL, 1=TR, 2=BL, 3=BR.
+pub fn outer_corners(mons: &[Monitor]) -> Vec<(u8, i32, i32)> {
+    let has = |px: i32, py: i32| mons.iter().any(|m| px >= m.x && px < m.x + m.w && py >= m.y && py < m.y + m.h);
+    let mut out = Vec::new();
+    for m in mons {
+        let (l, t, r, b) = (m.x, m.y, m.x + m.w - 1, m.y + m.h - 1);
+        if !has(l - 2, t) && !has(l, t - 2) {
+            out.push((0, l, t));
+        }
+        if !has(r + 2, t) && !has(r, t - 2) {
+            out.push((1, r, t));
+        }
+        if !has(l - 2, b) && !has(l, b + 2) {
+            out.push((2, l, b));
+        }
+        if !has(r + 2, b) && !has(r, b + 2) {
+            out.push((3, r, b));
+        }
+    }
+    out
+}
 
 /// Middle button state: 0 up, 1 down (not moved yet), 2 panning.
 static MIDDLE: AtomicU8 = AtomicU8::new(0);
@@ -461,39 +503,40 @@ fn handle(m: &MSLLHOOKSTRUCT, msg: u32, injected: bool) -> bool {
 /// button is held: that's a drag).
 fn hot_corner(p: POINT) {
     let mask = CORNERS.load(Ordering::Acquire);
-    if mask == 0 {
+    let n = CORNER_COUNT.load(Ordering::Acquire) as usize;
+    if mask == 0 || n == 0 {
         return;
     }
-    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let near = |v: i32, edge: i32, d: i32| (v - edge).abs() <= d;
-    let corner_at = |d: i32| -> Option<usize> {
-        let left = near(p.x, 0, d);
-        let right = near(p.x, w - 1, d);
-        let top = near(p.y, 0, d);
-        let bottom = near(p.y, h - 1, d);
-        match (left, right, top, bottom) {
-            (true, _, true, _) => Some(0),
-            (_, true, true, _) => Some(1),
-            (true, _, _, true) => Some(2),
-            (_, true, _, true) => Some(3),
-            _ => None,
-        }
+    let get = |i: usize| {
+        let kind = CORNER_KIND[i].load(Ordering::Acquire);
+        let packed = CORNER_XY[i].load(Ordering::Acquire) as u64;
+        (kind, (packed & 0xffff_ffff) as u32 as i32, (packed >> 32) as u32 as i32)
     };
-    let inside = IN_CORNER.load(Ordering::Acquire);
+    let near = |cx: i32, cy: i32, d: i32| (p.x - cx).abs() <= d && (p.y - cy).abs() <= d;
+    let inside = IN_CORNER.load(Ordering::Acquire) as usize;
     if inside != 0 {
+        let idx = inside - 1;
         // Re-arms once the cursor has left the corner properly.
-        if corner_at(CORNER_OUT) != Some(inside as usize - 1) {
+        if idx >= n || {
+            let (_, cx, cy) = get(idx);
+            !near(cx, cy, CORNER_OUT)
+        } {
             IN_CORNER.store(0, Ordering::Release);
         }
         return;
     }
-    let Some(c) = corner_at(CORNER_IN) else { return };
+    let hit = (0..n).find(|&i| {
+        let (kind, cx, cy) = get(i);
+        mask & (1 << kind) != 0 && near(cx, cy, CORNER_IN)
+    });
+    let Some(idx) = hit else { return };
+    let (kind, _, _) = get(idx);
     let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
-    if mask & (1 << c) == 0 || held {
+    if held {
         return;
     }
-    IN_CORNER.store(c as u8 + 1, Ordering::Release);
-    post(CORNER | c << 8, pack(p));
+    IN_CORNER.store(idx as u8 + 1, Ordering::Release);
+    post(CORNER | (kind as usize) << 8, pack(p));
 }
 
 fn replay_middle_click() {
@@ -526,5 +569,15 @@ mod tests {
         for (x, y) in [(0, 0), (1919, 1079), (-1920, -5), (3839, -1080)] {
             assert_eq!(unpack(pack(POINT { x, y })), (x as f64, y as f64));
         }
+    }
+
+    #[test]
+    fn outer_corners_skip_inner_seams() {
+        let mon = |x, y, w, h| Monitor { x, y, w, h, work_x: x, work_y: y, work_w: w, work_h: h, scale: 1.0, primary: x == 0 };
+        let one = [mon(0, 0, 1920, 1080)];
+        assert_eq!(outer_corners(&one), vec![(0, 0, 0), (1, 1919, 0), (2, 0, 1079), (3, 1919, 1079)]);
+
+        let two = [mon(0, 0, 1920, 1080), mon(1920, 0, 1920, 1080)];
+        assert_eq!(outer_corners(&two), vec![(0, 0, 0), (2, 0, 1079), (1, 3839, 0), (3, 3839, 1079)]);
     }
 }

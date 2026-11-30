@@ -120,7 +120,7 @@ An engine thread reads raw touchpad input and owns the canvas. A GPUI thread dra
 
 ## Limits
 
-- Windows on a second monitor join the canvas and drag around with the rest, but Apeiron's overlay (overview, thumbnails, minimap) only covers the primary monitor.
+- Every display shows its part of the one canvas, but the minimap stays on the primary display and the Desktop's files start out there. Tab strips are sized for the primary display's scale.
 - Minimized windows aren't on the canvas.
 - Elevated (admin) windows only move if Apeiron also runs as admin.
 

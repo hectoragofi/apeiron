@@ -20,7 +20,7 @@ use crate::engine::wins;
 use crate::ui::minimap;
 
 use super::thumbs::vis_screen_rect;
-use super::Canvas;
+use super::{Canvas, Display};
 
 /// How long to wait on an app to say what's under the cursor.
 const HIT_TIMEOUT_MS: u32 = 20;
@@ -45,6 +45,7 @@ impl Canvas {
         let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
         let same = self.live.map(|l| l.hwnd) == Some(map.hwnd);
         let on_top = unsafe { GetWindowLongPtrW(map.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+        let overlay = self.overlay_at(p);
         unsafe {
             if same || on_top {
                 let _ = SetWindowPos(map.hwnd, None, x, y, 0, 0, flags | SWP_NOZORDER);
@@ -55,13 +56,13 @@ impl Canvas {
                 // is in front, but not a trip through the topmost band:
                 // first just under the overlay (so it never shows over it),
                 // then back down to the top of the ordinary windows.
-                let _ = SetWindowPos(map.hwnd, Some(self.overlay), x, y, 0, 0, flags);
+                let _ = SetWindowPos(map.hwnd, Some(overlay), x, y, 0, 0, flags);
                 let _ = SetWindowPos(map.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags | SWP_NOMOVE);
             }
         }
         mouse::set_live(Some(map));
         if self.live.is_none() {
-            pass_through(self.overlay, true);
+            pass_through_all(&self.displays, true);
         }
         self.live = Some(map);
     }
@@ -70,7 +71,7 @@ impl Canvas {
     pub(super) fn end_live(&mut self) {
         if self.live.take().is_some() {
             mouse::set_live(None);
-            pass_through(self.overlay, false);
+            pass_through_all(&self.displays, false);
         }
     }
 
@@ -97,7 +98,8 @@ impl Canvas {
             return None;
         }
         if cfg.show_minimap && !self.wins.is_empty() {
-            let (l, t, r, b) = minimap::panel_rect(self.sw, self.scale());
+            let mon = self.primary_monitor();
+            let (l, t, r, b) = minimap::panel_rect(mon.x as f64, mon.y as f64, mon.w as f64, mon.scale);
             if p.0 >= l && p.0 < r && p.1 >= t && p.1 < b {
                 return None;
             }
@@ -132,6 +134,12 @@ fn nc_hit(h: HWND, q: POINT) -> Option<u32> {
         )
     };
     (ok.0 != 0).then_some(out as i16 as i32 as u32)
+}
+
+fn pass_through_all(displays: &[Display], on: bool) {
+    for d in displays {
+        pass_through(d.overlay, on);
+    }
 }
 
 /// Lets the mouse through the overlay to what's under it, or not. The

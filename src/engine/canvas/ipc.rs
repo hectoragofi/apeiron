@@ -137,7 +137,8 @@ impl Canvas {
         if !self.shown {
             return;
         }
-        if w <= self.sw && h <= self.sh {
+        let (_, mon) = self.active_monitor();
+        if w <= mon.w as f64 && h <= mon.h as f64 {
             let (tx, ty) = self.centre_on((x, y, w, h));
             self.animate_to(tx, ty, 1.0, true, None);
         } else {
@@ -181,7 +182,8 @@ impl Canvas {
                     .map(|w| [w.x, w.y, w.w, w.h])
                     .collect();
                 taken.extend(self.layout.regions());
-                let view = [self.cam_x, self.cam_y, self.sw, self.sh];
+                let (vx, vy, vw, vh) = wins::virtual_bounds(&self.monitors_vec());
+                let view = [self.cam_x + vx, self.cam_y + vy, vw, vh];
                 let rect = free_spot(&taken, view, w, h);
                 log!("ipc: reserved region {name:?} at {rect:?}");
                 rect

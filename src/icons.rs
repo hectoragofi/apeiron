@@ -65,33 +65,40 @@ struct Icons {
 
 static ICONS: OnceLock<Icons> = OnceLock::new();
 
-/// The GPUI windows that draw icons.
-#[derive(Clone, Copy)]
-pub enum Atlas {
-    Overlay,
-    Desktop,
-    Map,
+/// Per registered GPUI window (by HWND), the images it has yet to free from
+/// its sprite atlas. A hidden window doesn't render, so its share waits here
+/// until it next does.
+static GONE: OnceLock<Mutex<HashMap<isize, Vec<Arc<RenderImage>>>>> = OnceLock::new();
+
+fn gone_map() -> &'static Mutex<HashMap<isize, Vec<Arc<RenderImage>>>> {
+    GONE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-const ATLASES: [Atlas; 3] = [Atlas::Overlay, Atlas::Desktop, Atlas::Map];
+/// Registers a GPUI window's sprite atlas so pruned icons are queued for it.
+pub fn register_atlas(hwnd: isize) {
+    gone_map().lock().unwrap_or_else(|e| e.into_inner()).entry(hwnd).or_default();
+}
 
-/// Per atlas, the images it has yet to free. A hidden window doesn't render,
-/// so its share waits here until it next does.
-static GONE: [Mutex<Vec<Arc<RenderImage>>>; ATLASES.len()] = [const { Mutex::new(Vec::new()) }; ATLASES.len()];
+/// Stops tracking a closed GPUI window's sprite atlas.
+pub fn unregister_atlas(hwnd: isize) {
+    gone_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd);
+}
 
 fn bury(image: Arc<RenderImage>) {
-    for atlas in ATLASES {
-        GONE[atlas as usize].lock().unwrap_or_else(|e| e.into_inner()).push(image.clone());
+    let mut map = gone_map().lock().unwrap_or_else(|e| e.into_inner());
+    for list in map.values_mut() {
+        list.push(image.clone());
     }
 }
 
-fn take_gone(atlas: Atlas) -> Vec<Arc<RenderImage>> {
-    std::mem::take(&mut *GONE[atlas as usize].lock().unwrap_or_else(|e| e.into_inner()))
+fn take_gone(hwnd: isize) -> Vec<Arc<RenderImage>> {
+    let mut map = gone_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.get_mut(&hwnd).map(std::mem::take).unwrap_or_default()
 }
 
 /// Frees what `prune` let go of from `window`'s atlas. Call while rendering it.
-pub fn free_gone(atlas: Atlas, window: &mut Window) {
-    for image in take_gone(atlas) {
+pub fn free_gone(hwnd: isize, window: &mut Window) {
+    for image in take_gone(hwnd) {
         let _ = window.drop_image(image);
     }
 }
@@ -480,10 +487,15 @@ mod tests {
 
     #[test]
     fn every_atlas_frees_a_gone_image_once() {
+        let atlases = [101isize, 102, 103, 104];
+        for h in atlases {
+            register_atlas(h);
+        }
         bury(Arc::new(RenderImage::new(Vec::new())));
-        for atlas in ATLASES {
-            assert_eq!(take_gone(atlas).len(), 1);
-            assert!(take_gone(atlas).is_empty());
+        for h in atlases {
+            assert_eq!(take_gone(h).len(), 1);
+            assert!(take_gone(h).is_empty());
+            unregister_atlas(h);
         }
     }
 }
