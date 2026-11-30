@@ -287,7 +287,7 @@ impl Canvas {
     fn fill(&mut self, id: isize, half: bool) {
         let Some(i) = self.index(id) else { return };
         self.let_go(i);
-        let work = wins::primary_work();
+        let work = wins::monitor_work_at(super::cursor());
         let (ww, wh) = ((work.right - work.left) as f64, (work.bottom - work.top) as f64);
         let w = &mut self.wins[i];
         let (l, t, r, b) = w.inset;

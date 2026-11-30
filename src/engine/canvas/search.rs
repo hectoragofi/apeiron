@@ -40,6 +40,7 @@ impl Canvas {
             self.search = None;
         }
         if self.search.is_none() {
+            self.search_monitor = self.active_monitor().0;
             self.adding = None;
             self.minimized = minimized_infos();
             self.search = Some(self.ranked(String::new()));
@@ -100,6 +101,7 @@ impl Canvas {
         self.stop_timer(TIMER_SWITCH);
         let Some(sw) = self.switch.take() else { return };
         let want = sw.order[sw.sel];
+        self.search_monitor = self.active_monitor().0;
         let fresh = !self.shown;
         self.close_menu();
         self.begin();
@@ -163,7 +165,10 @@ impl Canvas {
         let (ox, oy) = self.origin;
         let in_view = id.and_then(|id| self.index(self.stand_in(id))).filter(|&i| {
             let (x, y, w, h) = self.wins[i].vis();
-            x >= ox && y >= oy && x + w <= ox + self.sw && y + h <= oy + self.sh
+            self.displays.iter().any(|d| {
+                let (mx, my, mw, mh) = d.mon.rect();
+                x >= ox + mx && y >= oy + my && x + w <= ox + mx + mw && y + h <= oy + my + mh
+            })
         });
         if let Some(id) = id.filter(|&id| in_view.is_some() && self.is_hidden_tab(id)) {
             self.switch_tab(id);
@@ -296,7 +301,8 @@ impl Canvas {
             && self.drag.is_none()
             && self.live.is_none();
         let win = up && cfg.win_key_search && self.menu.is_none();
-        keys::set_launcher_armed(typing, win, self.overlay);
+        let overlays: Vec<HWND> = self.displays.iter().map(|d| d.overlay).collect();
+        keys::set_launcher_armed(typing, win, &overlays);
         let slot_keys =
             up && self.hovered.is_none() && self.search.is_none() && self.menu.is_none() && self.drag.is_none() && self.live.is_none();
         keys::set_slot_keys(slot_keys);
@@ -364,11 +370,18 @@ impl Canvas {
         }
     }
 
-    /// The part of the screen below the search panel, inset by FRAME_MARGIN.
+    /// The part of the search monitor's screen below the search panel, inset by
+    /// FRAME_MARGIN.
     pub(super) fn search_area(&self) -> (f64, f64, f64, f64) {
         let empty = SearchState::default();
-        let panel = search::panel_rect(self.search.as_ref().unwrap_or(&empty), self.sw, self.scale());
-        (FRAME_MARGIN, panel.3 + FRAME_MARGIN, self.sw - FRAME_MARGIN, self.sh - FRAME_MARGIN)
+        let mon = self.displays.get(self.search_monitor).map(|d| d.mon).unwrap_or_else(|| self.primary_monitor());
+        let panel = search::panel_rect(self.search.as_ref().unwrap_or(&empty), mon.w as f64, mon.scale);
+        (
+            mon.x as f64 + FRAME_MARGIN,
+            mon.y as f64 + panel.3 + FRAME_MARGIN,
+            (mon.x + mon.w) as f64 - FRAME_MARGIN,
+            (mon.y + mon.h) as f64 - FRAME_MARGIN,
+        )
     }
 
     /// Enter: open the selected result. With nothing selected (no matches)

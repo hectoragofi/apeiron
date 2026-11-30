@@ -50,7 +50,9 @@ impl Canvas {
         if smart && cfg.magnetic_flick && vx.hypot(vy) * cfg.flick > FLICK_MIN {
             if let Some(i) = self.flick_target(tx, ty) {
                 let z = if near_one { 1.0 } else { self.zoom };
-                let (x, y) = snap::centred(self.wins[i].vis(), (self.sw / z, self.sh / z));
+                let (mx, my, mw, mh) = self.active_monitor().1.rect();
+                let (cx, cy) = snap::centred(self.wins[i].vis(), (mw / z, mh / z));
+                let (x, y) = (cx - mx / z, cy - my / z);
                 if near_one {
                     let h = self.wins[i].hwnd;
                     self.animate_to(x, y, 1.0, true, Some(h));
@@ -83,11 +85,12 @@ impl Canvas {
     /// lands on, if that's on.
     pub(super) fn land(&mut self, tx: f64, ty: f64, focus: Option<HWND>) {
         let p = cursor();
+        let (mx, my, mw, mh) = self.monitor_at(p).1.rect();
         let (wx, wy) = (tx + p.0 / self.zoom, ty + p.1 / self.zoom);
         let (mut x, mut y, mut focus) = (wx - p.0, wy - p.1, focus);
         if focus.is_none() && self.search.is_none() && self.cfg().land_framed {
-            if let Some(((fx, fy), i)) = snap::framing(&self.vis_rects(), (x, y, self.sw, self.sh)) {
-                (x, y, focus) = (fx, fy, Some(self.wins[i].hwnd));
+            if let Some(((fx, fy), i)) = snap::framing(&self.vis_rects(), (x + mx, y + my, mw, mh)) {
+                (x, y, focus) = (fx - mx, fy - my, Some(self.wins[i].hwnd));
             }
         }
         self.animate_to(x, y, 1.0, true, focus);
@@ -95,8 +98,9 @@ impl Canvas {
 
     /// The window a flick toward camera `(tx, ty)` should stop on.
     fn flick_target(&self, tx: f64, ty: f64) -> Option<usize> {
-        let (vw, vh) = (self.sw / self.zoom, self.sh / self.zoom);
-        let from = (self.cam_x + vw / 2.0, self.cam_y + vh / 2.0);
+        let (mx, my, mw, mh) = self.active_monitor().1.rect();
+        let (vw, vh) = (mw / self.zoom, mh / self.zoom);
+        let from = (self.cam_x + (mx + mw / 2.0) / self.zoom, self.cam_y + (my + mh / 2.0) / self.zoom);
         let travel = (tx - self.cam_x, ty - self.cam_y);
         let reach = (travel.0.hypot(travel.1) * 3.0).max(vw.max(vh) * 1.5);
         snap::flick_target(&self.vis_rects(), from, travel, reach)
@@ -110,23 +114,28 @@ impl Canvas {
         let all = snap::hull(&rects)?;
         let groups: Vec<snap::Rect> =
             snap::clusters(&rects, snap::CLUSTER_GAP).iter().map(|g| snap::bbox(&rects, g)).collect();
+        let (mx, my, mw, mh) = self.active_monitor().1.rect();
+        let ov = if self.wins.len() <= 1 { (mx, my, mw, mh) } else { wins::overview_rect(&self.monitors_vec()) };
         if cfg.zoom_fit {
             // A pinch zooms about the cursor, so that's what it's after.
             let p = cursor();
             let at = (tx + p.0 / self.zoom, ty + p.1 / self.zoom);
-            let mut candidates: Vec<snap::Rect> =
+            let local: Vec<snap::Rect> =
                 rects.iter().chain(&groups).copied().filter(|&r| snap::contains(r, at)).collect();
-            candidates.push(all);
-            let fit = snap::zoom_fit(&candidates, self.zoom, (self.sw, self.sh), FIT_MARGIN, MIN_ZOOM, 1.0 - SNAP);
-            if let Some((r, z)) = fit {
-                let (x, y) = snap::centred(r, (self.sw / z, self.sh / z));
-                return Some((x, y, z));
+            if let Some((r, z)) = snap::zoom_fit(&local, self.zoom, (mw, mh), FIT_MARGIN, MIN_ZOOM, 1.0 - SNAP) {
+                let (x, y) = snap::centred(r, (mw / z, mh / z));
+                return Some((x - mx / z, y - my / z, z));
+            }
+            if let Some((r, z)) = snap::zoom_fit(&[all], self.zoom, (ov.2, ov.3), FIT_MARGIN, MIN_ZOOM, 1.0 - SNAP) {
+                let (x, y) = snap::centred(r, (ov.2 / z, ov.3 / z));
+                return Some((x - ov.0 / z, y - ov.1 / z, z));
             }
         }
         if cfg.overview_snap {
-            let view = (tx, ty, self.sw / self.zoom, self.sh / self.zoom);
+            let (rx, ry, rw, rh) = ov;
+            let view = (tx + rx / self.zoom, ty + ry / self.zoom, rw / self.zoom, rh / self.zoom);
             if let Some(((x, y), _)) = snap::framing(&groups, view) {
-                return Some((x, y, self.zoom));
+                return Some((x - rx / self.zoom, y - ry / self.zoom, self.zoom));
             }
         }
         None
@@ -182,7 +191,12 @@ impl Canvas {
 
     /// Camera and zoom that show the canvas rect `b` with a margin.
     pub(super) fn fit(&self, b: (f64, f64, f64, f64)) -> (f64, f64, f64) {
-        fit_into(b, (FIT_MARGIN, FIT_MARGIN, self.sw - FIT_MARGIN, self.sh - FIT_MARGIN))
+        let (rx, ry, rw, rh) = if self.wins.len() <= 1 {
+            self.active_monitor().1.rect()
+        } else {
+            wins::overview_rect(&self.monitors_vec())
+        };
+        fit_into(b, (rx + FIT_MARGIN, ry + FIT_MARGIN, rx + rw - FIT_MARGIN, ry + rh - FIT_MARGIN))
     }
 
     /// Like `fit`, but below the search panel while searching.
@@ -234,8 +248,8 @@ impl Canvas {
     }
 
     /// Glide to 1:1 into window `i` where it is: the spot under `p` stays
-    /// put, as far as the whole window still fits on screen, and the window
-    /// gets the keyboard. Nothing is recentred.
+    /// put, as far as the whole window still fits on the display under `p`,
+    /// and the window gets the keyboard. Nothing is recentred.
     pub(super) fn step_in(&mut self, i: usize, p: (f64, f64)) {
         let w = &self.wins[i];
         if w.maximized {
@@ -244,7 +258,10 @@ impl Canvas {
         }
         let (vx, vy, vw, vh) = w.vis();
         let (x, y) = (self.cam_x + p.0 / self.zoom - p.0, self.cam_y + p.1 / self.zoom - p.1);
-        let (x, y) = (keep_in(x, vx, vw, self.sw), keep_in(y, vy, vh, self.sh));
+        // Kept on the display under the pointer: its left edge is at
+        // screen `mx`, so the camera is `mx` short of where that edge shows.
+        let (mx, my, mw, mh) = self.monitor_at(p).1.rect();
+        let (x, y) = (keep_in(x + mx, vx, vw, mw) - mx, keep_in(y + my, vy, vh, mh) - my);
         let h = w.hwnd;
         self.animate_to(x, y, 1.0, true, Some(h));
     }
@@ -316,7 +333,8 @@ impl Canvas {
         }
         let commit = !self.overview;
         let z = if commit { 1.0 } else { self.zoom };
-        self.animate_to(x - self.sw / 2.0 / z, y - self.sh / 2.0 / z, z, commit, None);
+        let (vx, vy, vw, vh) = wins::virtual_bounds(&self.monitors_vec());
+        self.animate_to(x - (vx + vw / 2.0) / z, y - (vy + vh / 2.0) / z, z, commit, None);
     }
 
     /// Fly to a window and focus it; a minimized one offered by the search
@@ -451,9 +469,19 @@ impl Canvas {
         let w = &self.wins[i];
         let (id, h, to, rect) = (w.id(), w.hwnd, (w.x, w.y), (w.x, w.y, w.w, w.h));
         let (tx, ty) = self.centre_on(rect);
-        let (vw, vh) = (self.sw / self.zoom, self.sh / self.zoom);
-        let view = (self.cam_x, self.cam_y, self.cam_x + vw, self.cam_y + vh);
-        let seen = rect.0 >= view.0 && rect.1 >= view.1 && rect.0 + rect.2 <= view.2 && rect.1 + rect.3 <= view.3;
+        let seen = self.displays.iter().any(|d| {
+            let (mx, my, mw, mh) = d.mon.rect();
+            let (vx, vy) = (self.cam_x + mx / self.zoom, self.cam_y + my / self.zoom);
+            let (vw, vh) = (mw / self.zoom, mh / self.zoom);
+            rect.0 >= vx && rect.1 >= vy && rect.0 + rect.2 <= vx + vw && rect.1 + rect.3 <= vy + vh
+        });
+        let (mx, my, mw, mh) = self.active_monitor().1.rect();
+        let view = (
+            self.cam_x + mx / self.zoom,
+            self.cam_y + my / self.zoom,
+            self.cam_x + (mx + mw) / self.zoom,
+            self.cam_y + (my + mh) / self.zoom,
+        );
         if seen && from.is_none() {
             self.animate_to(tx, ty, 1.0, true, Some(h));
         } else {
@@ -473,12 +501,12 @@ impl Canvas {
         }
     }
 
-    /// Camera at zoom 1 that centres the canvas rect `(x, y, w, h)`, or pins
-    /// its top-left if it's bigger than the screen.
+    /// Camera at zoom 1 that centres the canvas rect `(x, y, w, h)` on the
+    /// active monitor, or pins its top-left if it's bigger than the monitor.
     pub(super) fn centre_on(&self, (x, y, w, h): (f64, f64, f64, f64)) -> (f64, f64) {
-        let tx = if w < self.sw { x + w / 2.0 - self.sw / 2.0 } else { x };
-        let ty = if h < self.sh { y + h / 2.0 - self.sh / 2.0 } else { y };
-        (tx, ty)
+        let (mx, my, mw, mh) = self.active_monitor().1.rect();
+        let (cx, cy) = snap::centred((x, y, w, h), (mw, mh));
+        (cx - mx, cy - my)
     }
 
     pub(super) fn animate_to(&mut self, x: f64, y: f64, z: f64, commit: bool, focus: Option<HWND>) {

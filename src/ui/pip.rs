@@ -150,7 +150,9 @@ impl PipBar {
         };
         // This thread may see DPI-scaled coordinates; the engine's are physical.
         let k = super::screen_size().0 as f64 / snap.screen_w.max(1.0);
-        let s = super::primary_dpi() as f64 / 96.0 * k;
+        // Sized for the display the tile is on, as the engine hit-tests it.
+        let on = snap.monitors.iter().find(|m| m.contains((x + w / 2.0, y)));
+        let s = on.map_or(super::primary_dpi() as f64 / 96.0, |m| m.scale) * k;
         let rect = ((x * k).round() as i32, (y * k).round() as i32, (w * k).round() as i32, (BAR_H as f64 * s).round() as i32);
         let want = (rect, snap.overlay_visible);
         unsafe {

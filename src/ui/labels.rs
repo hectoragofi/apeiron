@@ -16,7 +16,7 @@ use super::motion::{self, fade, rise, FAST, NORMAL};
 use super::theme;
 use crate::icons;
 use crate::settings::Settings;
-use crate::shared::{Command, EngineHandle, Mode, Snapshot, WinInfo};
+use crate::shared::{Command, EngineHandle, Mode, Monitor, Snapshot, WinInfo};
 
 /// Labels appear below this zoom; closer in, title bars are readable.
 const LABEL_ZOOM: f64 = 0.75;
@@ -32,12 +32,12 @@ const TEXT_MIN_W: f32 = 64.0;
 const DIMMED: f32 = 0.3;
 
 /// Labels above every window, when zoomed out far enough.
-pub fn render(snap: &Snapshot, _settings: &Settings, engine: &EngineHandle, scale: f32) -> Vec<AnyElement> {
+pub fn render(snap: &Snapshot, _settings: &Settings, engine: &EngineHandle, mon: Monitor, scale: f32) -> Vec<AnyElement> {
     let mut out = Vec::new();
     if !snap.overlay_visible || snap.zoom >= LABEL_ZOOM {
         return out;
     }
-    let screen = size(px((snap.screen_w / scale as f64) as f32), px((snap.screen_h / scale as f64) as f32));
+    let screen = size(px((mon.w as f64 / scale as f64) as f32), px((mon.h as f64 / scale as f64) as f32));
     let matching = snap.search.as_ref().map(|s| &s.results);
     // Bottom-most first, so where labels overlap the upper window's wins.
     for w in snap.windows.iter().rev() {
@@ -46,32 +46,33 @@ pub fn render(snap: &Snapshot, _settings: &Settings, engine: &EngineHandle, scal
             continue;
         }
         let dim = matching.is_some_and(|m| !m.contains(&w.id));
-        out.extend(label(snap, w, engine, scale, screen, dim));
+        out.extend(label(snap, w, engine, mon, scale, screen, dim));
     }
     out
 }
 
 /// The ring around the window a click would open, while browsing. Shown
 /// whether or not labels are on; the selected search result has its own.
-pub fn hover(snap: &Snapshot, scale: f32) -> Option<AnyElement> {
+pub fn hover(snap: &Snapshot, mon: Monitor, scale: f32) -> Option<AnyElement> {
     let browsing = matches!(snap.mode, Mode::Overview | Mode::Search);
     let selected = snap.search.as_ref().and_then(|s| s.results.get(s.selected).copied());
     if !snap.overlay_visible || !browsing || snap.hovered == selected {
         return None;
     }
     let w = snap.windows.iter().find(|w| Some(w.id) == snap.hovered)?;
-    Some(fade(hover_ring(snap, w, scale), ("hover", w.id as u64), FAST, 1.).into_any_element())
+    Some(fade(hover_ring(snap, w, mon, scale), ("hover", w.id as u64), FAST, 1.).into_any_element())
 }
 
 fn label(
     snap: &Snapshot,
     w: &WinInfo,
     engine: &EngineHandle,
+    mon: Monitor,
     scale: f32,
     screen: Size<Pixels>,
     dim: bool,
 ) -> Option<AnyElement> {
-    let b = win_bounds(snap, w, scale);
+    let b = win_bounds(snap, w, mon, scale);
     let width = f32::from(b.size.width);
     let top = b.origin.y - px(LABEL_H + LABEL_GAP);
     let off_screen = b.origin.x > screen.width
@@ -117,15 +118,15 @@ fn label(
 }
 
 /// A soft ring just outside the window under the mouse.
-fn hover_ring(snap: &Snapshot, w: &WinInfo, scale: f32) -> Div {
-    ring(snap, w, scale, theme::color_a(HOVER))
+fn hover_ring(snap: &Snapshot, w: &WinInfo, mon: Monitor, scale: f32) -> Div {
+    ring(snap, w, mon, scale, theme::color_a(HOVER))
 }
 
 /// A 2 px ring hugging the window's visible edge from outside (the
 /// thumbnail covers anything drawn inside it), its corners following the
 /// window's own rounded ones.
-fn ring(snap: &Snapshot, w: &WinInfo, scale: f32, color: Hsla) -> Div {
-    let b = win_bounds(snap, w, scale);
+fn ring(snap: &Snapshot, w: &WinInfo, mon: Monitor, scale: f32, color: Hsla) -> Div {
+    let b = win_bounds(snap, w, mon, scale);
     let out = px(2.);
     let radius = px((8.0 * snap.zoom) as f32 / scale) + out;
     div()
@@ -140,7 +141,7 @@ fn ring(snap: &Snapshot, w: &WinInfo, scale: f32, color: Hsla) -> Div {
 }
 
 /// Rings around the selected windows.
-pub fn selection(snap: &Snapshot, scale: f32) -> Vec<AnyElement> {
+pub fn selection(snap: &Snapshot, mon: Monitor, scale: f32) -> Vec<AnyElement> {
     if !snap.overlay_visible {
         return Vec::new();
     }
@@ -148,13 +149,14 @@ pub fn selection(snap: &Snapshot, scale: f32) -> Vec<AnyElement> {
     snap.windows
         .iter()
         .filter(|w| snap.selected.contains(&w.id))
-        .map(|w| fade(ring(snap, w, scale, color), ("sel", w.id as u64), FAST, 1.).into_any_element())
+        .map(|w| fade(ring(snap, w, mon, scale, color), ("sel", w.id as u64), FAST, 1.).into_any_element())
         .collect()
 }
 
 /// The outline of the size a window is being resized to.
-pub fn resize_preview(snap: &Snapshot, scale: f32) -> Option<AnyElement> {
+pub fn resize_preview(snap: &Snapshot, mon: Monitor, scale: f32) -> Option<AnyElement> {
     let (l, t, r, b) = snap.resize_preview?;
+    let (l, t, r, b) = (l - mon.x as f64, t - mon.y as f64, r - mon.x as f64, b - mon.y as f64);
     let at = |v: f64| px(v as f32 / scale);
     let out = px(2.);
     let radius = px((8.0 * snap.zoom) as f32 / scale) + out;
@@ -173,8 +175,9 @@ pub fn resize_preview(snap: &Snapshot, scale: f32) -> Option<AnyElement> {
 }
 
 /// The selection box being drawn.
-pub fn marquee(snap: &Snapshot, scale: f32) -> Option<AnyElement> {
+pub fn marquee(snap: &Snapshot, mon: Monitor, scale: f32) -> Option<AnyElement> {
     let (l, t, r, b) = snap.marquee?;
+    let (l, t, r, b) = (l - mon.x as f64, t - mon.y as f64, r - mon.x as f64, b - mon.y as f64);
     let at = |v: f64| px(v as f32 / scale);
     let mut fill = theme::color(theme::ACCENT);
     fill.a = 0.12;
@@ -194,12 +197,13 @@ pub fn marquee(snap: &Snapshot, scale: f32) -> Option<AnyElement> {
 }
 
 /// The lines a dragged window is snapping to.
-pub fn guides(snap: &Snapshot, scale: f32) -> Vec<AnyElement> {
+pub fn guides(snap: &Snapshot, mon: Monitor, scale: f32) -> Vec<AnyElement> {
     let at = |v: f64| px(v as f32 / scale);
+    let (mx, my) = (mon.x as f64, mon.y as f64);
     snap.guides
         .iter()
         .map(|&(x0, y0, x1, y1)| {
-            let (l, t) = (x0.min(x1), y0.min(y1));
+            let (l, t) = (x0.min(x1) - mx, y0.min(y1) - my);
             div()
                 .absolute()
                 .left(at(l))
@@ -280,7 +284,7 @@ fn initial_icon(name: &str, size: f32) -> AnyElement {
 /// Where minimized and hidden windows will come back: dashed outlines at
 /// their spots, named, while zoomed out. Clicking one brings its window
 /// back there; its ✕ forgets the spot.
-pub fn away(snap: &Snapshot, engine: &EngineHandle, scale: f32) -> Vec<AnyElement> {
+pub fn away(snap: &Snapshot, engine: &EngineHandle, mon: Monitor, scale: f32) -> Vec<AnyElement> {
     if !snap.overlay_visible || snap.zoom >= 0.999 {
         return Vec::new();
     }
@@ -289,11 +293,11 @@ pub fn away(snap: &Snapshot, engine: &EngineHandle, scale: f32) -> Vec<AnyElemen
     // Live windows drawn over a spot take the click there (GPUI can't see
     // the thumbnails, so it would hand it to the placeholder).
     let covers: std::rc::Rc<Vec<Bounds<Pixels>>> =
-        std::rc::Rc::new(snap.windows.iter().map(|w| super::canvas_view::win_bounds(snap, w, scale)).collect());
+        std::rc::Rc::new(snap.windows.iter().map(|w| super::canvas_view::win_bounds(snap, w, mon, scale)).collect());
     snap.away
         .iter()
         .map(|w| {
-            let b = super::canvas_view::win_bounds(snap, w, scale);
+            let b = super::canvas_view::win_bounds(snap, w, mon, scale);
             let name = if w.title.is_empty() { w.exe.clone() } else { w.title.clone() };
             let (id, restore, forget) = (w.id, engine.clone(), engine.clone());
             let (covers, covers_x) = (covers.clone(), covers.clone());
@@ -369,7 +373,7 @@ pub fn away(snap: &Snapshot, engine: &EngineHandle, scale: f32) -> Vec<AnyElemen
 }
 
 /// A dashed accent outline around each group of windows stuck together.
-pub fn sticks(snap: &Snapshot, scale: f32) -> Vec<AnyElement> {
+pub fn sticks(snap: &Snapshot, mon: Monitor, scale: f32) -> Vec<AnyElement> {
     if !snap.overlay_visible || snap.zoom >= 0.999 {
         return Vec::new();
     }
@@ -381,7 +385,7 @@ pub fn sticks(snap: &Snapshot, scale: f32) -> Vec<AnyElement> {
                 .windows
                 .iter()
                 .filter(|w| g.contains(&w.id))
-                .map(|w| super::canvas_view::win_bounds(snap, w, scale))
+                .map(|w| super::canvas_view::win_bounds(snap, w, mon, scale))
                 .collect();
             if rects.len() < 2 {
                 return None;
@@ -503,10 +507,12 @@ pub fn light_theme() -> bool {
 
 /// Where a group's tab bar goes on the overlay: on top of its spot, as wide
 /// as it. None when it would be off screen or too narrow.
-fn strip_bounds(snap: &Snapshot, spot: (f64, f64, f64, f64), scale: f32) -> Option<Bounds<Pixels>> {
-    let (sw, sh) = ((snap.screen_w / scale as f64) as f32, (snap.screen_h / scale as f64) as f32);
+fn strip_bounds(snap: &Snapshot, spot: (f64, f64, f64, f64), mon: Monitor, scale: f32) -> Option<Bounds<Pixels>> {
+    let (sw, sh) = ((mon.w as f64 / scale as f64) as f32, (mon.h as f64 / scale as f64) as f32);
     let s = snap.zoom / scale as f64;
-    let (x, y, w) = (((spot.0 - snap.cam_x) * s) as f32, ((spot.1 - snap.cam_y) * s) as f32, (spot.2 * s) as f32);
+    let x = (((spot.0 - snap.cam_x) * snap.zoom - mon.x as f64) / scale as f64) as f32;
+    let y = (((spot.1 - snap.cam_y) * snap.zoom - mon.y as f64) / scale as f64) as f32;
+    let w = (spot.2 * s) as f32;
     let top = y - STRIP_H;
     let off = x > sw || x + w < 0. || top > sh || top + STRIP_H < 0.;
     (!off && w >= LABEL_MIN_W).then(|| Bounds::new(point(px(x), px(top)), size(px(w), px(STRIP_H))))
@@ -515,15 +521,15 @@ fn strip_bounds(snap: &Snapshot, spot: (f64, f64, f64, f64), scale: f32) -> Opti
 /// The tab bar on top of each tab group, at any zoom, on the overlay (on
 /// the desktop each has a window of its own, see `strips`). Click to show,
 /// drag to reorder, split or take out, right click for more.
-pub fn tabs(snap: &Snapshot, engine: &EngineHandle, scale: f32) -> Vec<AnyElement> {
+pub fn tabs(snap: &Snapshot, engine: &EngineHandle, mon: Monitor, scale: f32) -> Vec<AnyElement> {
     let matching = snap.search.as_ref().map(|s| &s.results);
     let mut out = Vec::new();
     for group in &snap.tabs {
         if !snap.windows.iter().any(|w| w.id == group.active) || group.tabs.is_empty() {
             continue;
         }
-        let Some(b) = strip_bounds(snap, group.spot, scale) else { continue };
-        let bar = strip_bar(snap, group, f32::from(b.size.width), engine, scale, (0., 0.))
+        let Some(b) = strip_bounds(snap, group.spot, mon, scale) else { continue };
+        let bar = strip_bar(snap, group, f32::from(b.size.width), engine, scale, (mon.x as f64, mon.y as f64))
             .absolute()
             .left(b.origin.x)
             .top(b.origin.y);
@@ -812,15 +818,15 @@ fn landing(l: Pixels, t: Pixels, w: Pixels, h: Pixels, radius: Pixels) -> Div {
 
 /// Where a dragged window would land as a tab: an outline around the
 /// window it joins and an "Add as tab" bar where its tab bar goes.
-pub fn tab_drop(snap: &Snapshot, scale: f32) -> Vec<AnyElement> {
+pub fn tab_drop(snap: &Snapshot, mon: Monitor, scale: f32) -> Vec<AnyElement> {
     let Some(w) = snap.tab_drop.and_then(|id| snap.windows.iter().find(|w| w.id == id)) else { return Vec::new() };
-    let wb = win_bounds(snap, w, scale);
+    let wb = win_bounds(snap, w, mon, scale);
     let radius = px((8.0 * snap.zoom) as f32 / scale + 2.);
     let ring = landing(wb.origin.x - px(2.), wb.origin.y - px(2.), wb.size.width + px(4.), wb.size.height + px(4.), radius)
         .bg(transparent_black());
     let mut out = vec![fade(ring, ("droptarget", w.id as u64), FAST, 1.).into_any_element()];
     let spot = snap.tabs.iter().find(|t| t.active == w.id).map_or((w.x, w.y, w.w, w.h), |t| t.spot);
-    if let Some(b) = strip_bounds(snap, spot, scale) {
+    if let Some(b) = strip_bounds(snap, spot, mon, scale) {
         out.push(
             landing(b.origin.x, b.origin.y, b.size.width, b.size.height, px(BAR_RADIUS))
                 .rounded_b(px(0.))
@@ -843,14 +849,15 @@ pub fn tab_drop(snap: &Snapshot, scale: f32) -> Vec<AnyElement> {
 
 /// A tab being dragged: where it would land, and the tab itself under the
 /// cursor with a word on what letting go does.
-pub fn tab_dragging(snap: &Snapshot, scale: f32) -> Vec<AnyElement> {
+pub fn tab_dragging(snap: &Snapshot, mon: Monitor, scale: f32) -> Vec<AnyElement> {
     let Some(d) = snap.tab_drag.as_ref() else { return Vec::new() };
     let at = |v: f64| px(v as f32 / scale);
+    let (mx, my) = (mon.x as f64, mon.y as f64);
     let mut out = Vec::new();
     if let Some((l, t, r, b)) = d.preview {
         let radius = px((10.0 * snap.zoom) as f32 / scale).max(px(6.));
         let k = motion::key(d.id, d.hint.len() as u64);
-        out.push(fade(landing(at(l), at(t), at(r - l), at(b - t), radius), ("landing", k), FAST, 1.).into_any_element());
+        out.push(fade(landing(at(l - mx), at(t - my), at(r - l), at(b - t), radius), ("landing", k), FAST, 1.).into_any_element());
     }
     let Some(w) = snap.tabs.iter().flat_map(|g| &g.tabs).find(|t| t.id == d.id) else { return out };
     let name = if w.title.is_empty() { w.exe.clone() } else { w.title.clone() };
@@ -877,10 +884,10 @@ pub fn tab_dragging(snap: &Snapshot, scale: f32) -> Vec<AnyElement> {
                 .text_color(theme::color(theme::TEXT))
                 .child(SharedString::from(name)),
         );
-    let top = at(d.y) - px(STRIP_H / 2.);
+    let top = at(d.y - my) - px(STRIP_H / 2.);
     let mut card = div()
         .absolute()
-        .left(at(d.x) - px(90.))
+        .left(at(d.x - mx) - px(90.))
         .top(top)
         .w(px(180.))
         .flex()

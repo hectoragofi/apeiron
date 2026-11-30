@@ -10,7 +10,7 @@ use gpui::*;
 use super::theme;
 use crate::desk::{self, ItemView, View};
 use crate::icons;
-use crate::shared::Snapshot;
+use crate::shared::{Monitor, Snapshot};
 
 /// Below this on-screen icon size (logical px) only icons are drawn, and
 /// below `MIN_ICON` nothing.
@@ -22,7 +22,8 @@ const SHADOW: u32 = 0x000000a0;
 /// The desktop region's outline while zoomed out.
 const OUTLINE: u32 = 0xffffff22;
 
-pub fn render(snap: &Snapshot, scale: f32) -> Vec<AnyElement> {
+/// Drawn into one display's window, `mon`.
+pub fn render(snap: &Snapshot, mon: Monitor, scale: f32) -> Vec<AnyElement> {
     let view = desk::view();
     let mut out = Vec::new();
     let Some(region) = view.region else { return out };
@@ -30,8 +31,9 @@ pub fn render(snap: &Snapshot, scale: f32) -> Vec<AnyElement> {
     // (canvas pixels per logical pixel at zoom 1).
     let k = snap.zoom / scale as f64;
     let s = view.cell.0 / desk::CELL_W;
-    let (sw, sh) = (snap.screen_w / scale as f64, snap.screen_h / scale as f64);
-    let to = |x: f64, y: f64| ((x - snap.cam_x) * k, (y - snap.cam_y) * k);
+    let (sw, sh) = (mon.w as f64 / scale as f64, mon.h as f64 / scale as f64);
+    let (mx, my) = (mon.x as f64 / scale as f64, mon.y as f64 / scale as f64);
+    let to = |x: f64, y: f64| ((x - snap.cam_x) * k - mx, (y - snap.cam_y) * k - my);
 
     if snap.overlay_visible && snap.zoom < 0.95 {
         out.push(outline(region, to, k, s));

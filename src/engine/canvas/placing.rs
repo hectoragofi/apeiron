@@ -49,7 +49,10 @@ impl Canvas {
         // if it's there, else the screen centred on it.
         let (ox, oy) = self.origin;
         let (cx, cy) = (vis.0 + vis.2 / 2.0, vis.1 + vis.3 / 2.0);
-        let inside = cx >= ox && cx < ox + self.sw && cy >= oy && cy < oy + self.sh;
+        let inside = self.displays.iter().any(|d| {
+            let (mx, my, mw, mh) = d.mon.rect();
+            cx >= ox + mx && cx < ox + mx + mw && cy >= oy + my && cy < oy + my + mh
+        });
         let (fx, fy) = if inside { (ox, oy) } else { self.centre_on(self.wins[i].vis()) };
         self.place_after = Some((fg.0 as isize, p, Instant::now()));
         self.animate_to(fx, fy, 1.0, true, Some(fg));

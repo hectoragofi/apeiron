@@ -154,8 +154,11 @@ impl Canvas {
         let (cx, cy) = slot.camera;
         // Zoom out to show the windows going home and where the camera is
         // headed, then land there.
-        let (vw, vh) = (self.sw / self.zoom, self.sh / self.zoom);
-        let mut b = (self.cam_x.min(cx), self.cam_y.min(cy), (self.cam_x + vw).max(cx + self.sw), (self.cam_y + vh).max(cy + self.sh));
+        // What every display shows now and will show at the saved camera.
+        let (sx, sy, sw, sh) = wins::virtual_bounds(&self.monitors_vec());
+        let (vx, vy) = (self.cam_x + sx / self.zoom, self.cam_y + sy / self.zoom);
+        let (vw, vh) = (sw / self.zoom, sh / self.zoom);
+        let mut b = (vx.min(cx + sx), vy.min(cy + sy), (vx + vw).max(cx + sx + sw), (vy + vh).max(cy + sy + sh));
         for &(id, from, to) in &moves {
             if let Some(w) = self.wins.iter().find(|w| w.id() == id) {
                 b = (b.0.min(from.0).min(to.0), b.1.min(from.1).min(to.1), b.2.max(from.0.max(to.0) + w.w), b.3.max(from.1.max(to.1) + w.h));

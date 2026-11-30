@@ -1,6 +1,7 @@
 //! Picture in picture: any window shrinks into a small live tile floating
 //! in a corner of the screen, above everything (the overview and maximized
-//! windows too), never taking the keyboard.
+//! windows too), never taking the keyboard. With several displays a tile
+//! rests in the work area of the display it was made or dropped on.
 //!
 //! A tile is a small window of the engine's own showing the real window as
 //! a DWM thumbnail. The real window leaves the canvas meanwhile and waits
@@ -8,8 +9,8 @@
 //! back if Apeiron dies). Not quite all of it, though: browsers and other
 //! Chromium apps stop painting once no part of their window is on a screen
 //! or uncovered, which would freeze the tile. So it's kept topmost with only
-//! its bottom-right pixel (normally in its invisible resize border) on the
-//! virtual screen's top-left corner, under a one-pixel window of ours that
+//! its bottom-right pixel (normally in its invisible resize border) on a
+//! display's top-left corner, under a one-pixel window of ours that
 //! takes the mouse there. The topmost flag goes back as it was when the
 //! window leaves its tile; it's recorded so a rescue puts it back too.
 //!
@@ -31,7 +32,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, Tr
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::engine::wins;
-use crate::shared::{PipSnap, WinInfo, PIP_BACK, PIP_BODY, PIP_CLOSE};
+use crate::shared::{Monitor, PipSnap, WinInfo, PIP_BACK, PIP_BODY, PIP_CLOSE};
 use crate::ui::pip as chrome;
 
 use super::pip_math::{self, Area, Corner, Rect, Rest, Spring};
@@ -79,6 +80,8 @@ pub(super) struct Pip {
     win: Win,
     tile: HWND,
     thumb: isize,
+    /// The work area of the display it rests on.
+    area: Area,
     rest: Rest,
     order: u64,
     /// Resting width, physical pixels; the height follows the aspect.
@@ -212,11 +215,6 @@ impl Canvas {
         self.pip.tiles.iter().position(|p| p.tile == tile)
     }
 
-    fn pip_area(&self) -> Area {
-        let r = wins::primary_work();
-        (r.left as f64, r.top as f64, r.right as f64, r.bottom as f64)
-    }
-
     /// The shortcut: the window in front (in the overview, the one under
     /// the mouse or the one selected) goes into a tile. With none, the
     /// newest tile comes back.
@@ -288,7 +286,7 @@ impl Canvas {
         let was_topmost = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
         log!("picture in picture: {}", w.exe);
         park(h, w.w, w.h);
-        (w.placed, w.shown) = (None, None);
+        w.placed = None;
         self.parked.insert(id);
         wins::save_parked(&self.parked);
         if !was_topmost {
@@ -296,15 +294,18 @@ impl Canvas {
             wins::save_raised(&self.pip.raised);
         }
         self.pip.seq += 1;
-        let area = self.pip_area();
-        let corner = pip_math::nearest_corner(area, (start.0 + start.2 / 2.0, start.1 + start.3 / 2.0));
+        // The corner nearest it, on the display it's drawn on.
+        let centre = (start.0 + start.2 / 2.0, start.1 + start.3 / 2.0);
+        let area = area_at(centre);
+        let corner = pip_math::nearest_corner(area, centre);
         let mut p = Pip {
             win: w,
             tile,
             thumb,
+            area,
             rest: Rest::Corner(corner),
             order: self.pip.seq,
-            width: DEFAULT_W * self.scale(),
+            width: DEFAULT_W * self.scale_at(centre),
             aspect,
             x: Spring::at(start.0),
             y: Spring::at(start.1),
@@ -358,11 +359,7 @@ impl Canvas {
         }
         if step_in && self.cfg().canvas {
             // Already in full view where the camera rests: no flight needed.
-            let seen = !self.shown
-                && x >= self.cam_x
-                && y >= self.cam_y
-                && x + vw <= self.cam_x + self.sw
-                && y + vh <= self.cam_y + self.sh;
+            let seen = !self.shown && self.within_a_display((x - self.cam_x, y - self.cam_y, vw, vh));
             if !seen {
                 let (tx, ty) = self.centre_on(spot);
                 if !self.shown {
@@ -388,7 +385,7 @@ impl Canvas {
             (false, _) => (self.cam_x, self.cam_y, 1.0),
         };
         let r = ((vx - cx) * z, (vy - cy) * z, vw * z, vh * z);
-        let seen = r.0 < self.sw && r.1 < self.sh && r.0 + r.2 > 0.0 && r.1 + r.3 > 0.0;
+        let seen = self.touches_a_display(r);
         (r, !seen && !step_in)
     }
 
@@ -397,31 +394,49 @@ impl Canvas {
         if self.pip.tiles.is_empty() {
             return;
         }
-        let area = self.pip_area();
-        let s = self.scale();
-        let (margin, gap, sliver) = (MARGIN * s, GAP * s, SLIVER * s);
-        let max_w = (MAX_W * s).min((area.2 - area.0) * MAX_W_SHARE);
-        let max_h = (area.3 - area.1) * MAX_H_SHARE;
+        // A display's work area may have changed or gone: each tile rests
+        // on the one nearest where it was.
         for p in &mut self.pip.tiles {
+            p.area = area_at(centre(p.area));
+        }
+        let scales: Vec<f64> = self.pip.tiles.iter().map(|p| self.scale_at(centre(p.area))).collect();
+        for (p, &s) in self.pip.tiles.iter_mut().zip(&scales) {
+            let max_w = (MAX_W * s).min((p.area.2 - p.area.0) * MAX_W_SHARE);
+            let max_h = (p.area.3 - p.area.1) * MAX_H_SHARE;
             p.width = pip_math::fit_width(p.width, p.aspect, MIN_W * s, max_w, max_h);
         }
         let targets: Vec<Option<(Rect, bool)>> =
             self.pip.tiles.iter().map(|p| p.leaving.map(|step_in| self.leave_rect(p, step_in))).collect();
-        for corner in [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight] {
-            let mut here: Vec<usize> = (0..self.pip.tiles.len())
-                .filter(|&k| {
-                    let p = &self.pip.tiles[k];
-                    p.rest == Rest::Corner(corner) && p.leaving.is_none() && p.drag.as_ref().is_none_or(|d| !d.moved)
-                })
-                .collect();
-            here.sort_by_key(|&k| self.pip.tiles[k].order);
-            let sizes: Vec<(f64, f64)> = here.iter().map(|&k| (self.pip.tiles[k].width, self.pip.tiles[k].width / self.pip.tiles[k].aspect)).collect();
-            for (&k, (x, y)) in here.iter().zip(pip_math::stack(area, margin, gap, corner, &sizes)) {
-                let p = &mut self.pip.tiles[k];
-                (p.x.target, p.y.target, p.w.target, p.alpha.target) = (x, y, p.width, 255.0);
+        // Each display's corners stack on their own.
+        let mut areas: Vec<(Area, f64)> = Vec::new();
+        for (p, &s) in self.pip.tiles.iter().zip(&scales) {
+            if !areas.iter().any(|&(a, _)| a == p.area) {
+                areas.push((p.area, s));
             }
         }
-        for (p, target) in self.pip.tiles.iter_mut().zip(targets) {
+        for (area, s) in areas {
+            let (margin, gap) = (MARGIN * s, GAP * s);
+            for corner in [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight] {
+                let mut here: Vec<usize> = (0..self.pip.tiles.len())
+                    .filter(|&k| {
+                        let p = &self.pip.tiles[k];
+                        p.area == area
+                            && p.rest == Rest::Corner(corner)
+                            && p.leaving.is_none()
+                            && p.drag.as_ref().is_none_or(|d| !d.moved)
+                    })
+                    .collect();
+                here.sort_by_key(|&k| self.pip.tiles[k].order);
+                let sizes: Vec<(f64, f64)> =
+                    here.iter().map(|&k| (self.pip.tiles[k].width, self.pip.tiles[k].width / self.pip.tiles[k].aspect)).collect();
+                for (&k, (x, y)) in here.iter().zip(pip_math::stack(area, margin, gap, corner, &sizes)) {
+                    let p = &mut self.pip.tiles[k];
+                    (p.x.target, p.y.target, p.w.target, p.alpha.target) = (x, y, p.width, 255.0);
+                }
+            }
+        }
+        for ((p, target), s) in self.pip.tiles.iter_mut().zip(targets).zip(scales) {
+            let (margin, sliver) = (MARGIN * s, SLIVER * s);
             match (target, p.rest) {
                 // Shrinks a little about its middle as it fades out.
                 (Some((_, true)), _) if p.alpha.target != 0.0 => {
@@ -436,9 +451,9 @@ impl Canvas {
                 }
                 (None, Rest::Tucked(side, y)) => {
                     let h = p.width / p.aspect;
-                    let y = pip_math::tucked_y(area, margin, y, h);
+                    let y = pip_math::tucked_y(p.area, margin, y, h);
                     p.rest = Rest::Tucked(side, y);
-                    p.x.target = pip_math::tucked_x(area, side, p.width, sliver);
+                    p.x.target = pip_math::tucked_x(p.area, side, p.width, sliver);
                     (p.y.target, p.w.target, p.alpha.target) = (y, p.width, TUCKED_ALPHA);
                 }
                 (None, Rest::Corner(_)) => {}
@@ -503,7 +518,8 @@ impl Canvas {
         self.pip.raised.remove(&id);
         wins::save_raised(&self.pip.raised);
         let mut w = p.win;
-        (w.placed, w.shown, w.thumb) = (None, None, 0);
+        w.placed = None;
+        w.thumbs.clear();
         self.wins.insert(0, w);
         if self.shown {
             // On the overlay it's a thumbnail again; the next commit
@@ -584,7 +600,8 @@ impl Canvas {
             if unsafe { IsWindow(Some(h)) }.as_bool() {
                 restore_topmost(h, p.was_topmost);
                 let mut w = p.win;
-                (w.placed, w.shown, w.thumb) = (None, None, 0);
+                w.placed = None;
+                w.thumbs.clear();
                 self.away.retain(|o| o.hwnd != h);
                 self.away.insert(0, w);
             } else {
@@ -636,7 +653,7 @@ impl Canvas {
     }
 
     fn show_cap(&mut self) {
-        let (vx, vy) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
+        let (vx, vy) = park_corner(&wins::monitor_infos());
         if self.pip.cap == 0 {
             self.pip.cap = create_tile((vx, vy, 1, 1), true).map_or(0, |h| h.0 as isize);
         }
@@ -684,8 +701,8 @@ impl Canvas {
     /// bar, or the rest of it.
     fn tile_part(&self, k: usize, c: (f64, f64)) -> u8 {
         let p = &self.pip.tiles[k];
-        let s = self.scale();
-        let (x, y, w, _) = p.rect();
+        let (x, y, w, h) = p.rect();
+        let s = self.scale_at((x + w / 2.0, y + h / 2.0));
         let (lx, ly) = (c.0 - x, c.1 - y);
         let (inset, size) = (chrome::BUTTON_INSET as f64 * s, chrome::BUTTON as f64 * s);
         let top = (chrome::BAR_H as f64 * s - size) / 2.0;
@@ -720,7 +737,7 @@ impl Canvas {
     fn tile_move(&mut self, tile: HWND) -> bool {
         let Some(k) = self.pip_of_tile(tile) else { return false };
         let c = cursor();
-        let slop = DRAG_SLOP * self.scale();
+        let slop = DRAG_SLOP * self.scale_at(c);
         let part = self.tile_part(k, c);
         let p = &mut self.pip.tiles[k];
         let id = p.id();
@@ -770,8 +787,7 @@ impl Canvas {
             match (self.pip.tiles[k].rest, d.part) {
                 // A tucked tile clicked comes back out.
                 (Rest::Tucked(side, _), _) => {
-                    let area = self.pip_area();
-                    let corner = pip_math::untuck(area, side, self.pip.tiles[k].rect());
+                    let corner = pip_math::untuck(self.pip.tiles[k].area, side, self.pip.tiles[k].rect());
                     self.pip.seq += 1;
                     let p = &mut self.pip.tiles[k];
                     (p.rest, p.order) = (Rest::Corner(corner), self.pip.seq);
@@ -798,11 +814,14 @@ impl Canvas {
         let still = d.last.1.elapsed() > THROW_STALE;
         let cap = |v: f64| v.clamp(-MAX_THROW, MAX_THROW);
         let vel = if still { (0.0, 0.0) } else { (cap(d.vel.0), cap(d.vel.1)) };
-        let area = self.pip_area();
-        let margin = MARGIN * self.scale();
+        // It rests on the display it was let go over.
+        let c = cursor();
+        let area = area_at(c);
+        let margin = MARGIN * self.scale_at(c);
         self.pip.seq += 1;
         let seq = self.pip.seq;
         let p = &mut self.pip.tiles[k];
+        p.area = area;
         p.rest = pip_math::release(area, margin, p.rect(), vel);
         p.order = seq;
         (p.x.vel, p.y.vel) = vel;
@@ -839,10 +858,29 @@ fn info(w: &Win) -> WinInfo {
     WinInfo { id: w.id(), title: w.title.clone(), exe: w.exe.clone(), x, y, w: vw, h: vh, focused: false }
 }
 
-/// Puts `h` above other windows with only its bottom-right pixel on the
-/// virtual screen (its top-left corner), so it keeps painting.
+/// The work area of the display at screen point `p` (or the nearest one),
+/// as `(left, top, right, bottom)`.
+fn area_at(p: (f64, f64)) -> Area {
+    let r = wins::monitor_work_at(p);
+    (r.left as f64, r.top as f64, r.right as f64, r.bottom as f64)
+}
+
+fn centre((l, t, r, b): Area) -> (f64, f64) {
+    ((l + r) / 2.0, (t + b) / 2.0)
+}
+
+/// Where parked windows keep their one pixel: the top-left corner of the
+/// display nearest the virtual screen's top-left. That corner is always on
+/// a display, which the virtual screen's own corner isn't when displays are
+/// staggered (and a window with no pixel on a display stops painting).
+fn park_corner(mons: &[Monitor]) -> (i32, i32) {
+    mons.iter().map(|m| (m.x, m.y)).min_by_key(|&(x, y)| (i64::from(x) + i64::from(y), y)).unwrap_or((0, 0))
+}
+
+/// Puts `h` above other windows with only its bottom-right pixel on screen
+/// (a display's top-left corner, see `park_corner`), so it keeps painting.
 fn park(h: HWND, w: f64, hgt: f64) {
-    let (vx, vy) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
+    let (vx, vy) = park_corner(&wins::monitor_infos());
     let (x, y) = (vx + 1 - w.round() as i32, vy + 1 - hgt.round() as i32);
     // Waits (unless hung), so the cover pixel raised next lands above it.
     let mut flags = SWP_NOSIZE | SWP_NOACTIVATE;
@@ -953,4 +991,25 @@ unsafe extern "system" fn tile_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::park_corner;
+    use crate::shared::Monitor;
+
+    fn mon(x: i32, y: i32, w: i32, h: i32) -> Monitor {
+        Monitor { x, y, w, h, work_x: x, work_y: y, work_w: w, work_h: h, scale: 1.0, primary: x == 0 && y == 0 }
+    }
+
+    #[test]
+    fn parked_pixel_is_always_on_a_display() {
+        assert_eq!(park_corner(&[mon(0, 0, 1920, 1080)]), (0, 0));
+        // Side by side, the left one further left: its corner.
+        assert_eq!(park_corner(&[mon(0, 0, 1920, 1080), mon(-2560, -180, 2560, 1440)]), (-2560, -180));
+        // Staggered: the virtual screen's corner (0, -1080) is on neither.
+        let corner = park_corner(&[mon(0, 0, 1920, 1080), mon(1920, -1080, 1920, 1080)]);
+        assert!(corner == (0, 0) || corner == (1920, -1080));
+        assert_eq!(park_corner(&[]), (0, 0));
+    }
 }

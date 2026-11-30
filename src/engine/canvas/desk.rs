@@ -265,7 +265,7 @@ impl Canvas {
         unsafe {
             let h = WindowFromPoint(POINT { x: x as i32, y: y as i32 });
             let root = GetAncestor(h, GA_ROOT);
-            if root.0.is_null() || root == self.bg || root == self.overlay {
+            if root.0.is_null() || self.displays.iter().any(|d| root == d.bg || root == d.overlay) {
                 return false;
             }
             let mut pid = 0;
@@ -434,7 +434,11 @@ impl Canvas {
         let [x, y, w, h] = self.desk_region();
         let (tx, ty) = self.centre_on((x, y, w, h));
         let heading = self.anim.as_ref().map_or((self.cam_x, self.cam_y, self.zoom), |a| a.to);
-        let there = (heading.0 - tx).abs() < 2.0 && (heading.1 - ty).abs() < 2.0 && (heading.2 - 1.0).abs() < 1e-3;
+        // There already: at 1:1 with the desktop wholly on a display (it
+        // flies to the display under the pointer, which may since be another).
+        let flown = (heading.0 - tx).abs() < 2.0 && (heading.1 - ty).abs() < 2.0;
+        let there =
+            (heading.2 - 1.0).abs() < 1e-3 && (flown || self.within_a_display((x - heading.0, y - heading.1, w, h)));
         if there {
             let Some(back) = self.desk.back.take() else { return };
             if !self.shown {

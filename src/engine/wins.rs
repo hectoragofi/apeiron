@@ -14,10 +14,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::settings::data_dir;
+use crate::shared::Monitor;
 
 /// Visible, app-like top-level windows, topmost first.
 pub fn app_windows(include_maximized: bool) -> Vec<HWND> {
@@ -448,6 +449,130 @@ fn monitors() -> Vec<(RECT, RECT)> {
     v
 }
 
+/// Connected monitors with their full/work rects and DPI scales, primary first.
+pub fn monitor_infos() -> Vec<Monitor> {
+    unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        let v = &mut *(lp.0 as *mut Vec<Monitor>);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(m, &mut mi).as_bool() {
+            let (mut dx, mut dy) = (96u32, 96u32);
+            let scale = if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+                dx as f64 / 96.0
+            } else {
+                1.0
+            };
+            let mon = mi.rcMonitor;
+            let work = mi.rcWork;
+            v.push(Monitor {
+                x: mon.left,
+                y: mon.top,
+                w: (mon.right - mon.left).max(1),
+                h: (mon.bottom - mon.top).max(1),
+                work_x: work.left,
+                work_y: work.top,
+                work_w: (work.right - work.left).max(1),
+                work_h: (work.bottom - work.top).max(1),
+                scale,
+                primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0,
+            });
+        }
+        true.into()
+    }
+    let mut v: Vec<Monitor> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
+    }
+    if v.is_empty() {
+        let work = primary_work();
+        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN).max(1), GetSystemMetrics(SM_CYSCREEN).max(1)) };
+        v.push(Monitor {
+            x: 0,
+            y: 0,
+            w: sw,
+            h: sh,
+            work_x: work.left,
+            work_y: work.top,
+            work_w: (work.right - work.left).max(1),
+            work_h: (work.bottom - work.top).max(1),
+            scale: 1.0,
+            primary: true,
+        });
+    }
+    v.sort_by_key(|m| (!m.primary, m.x, m.y));
+    v
+}
+
+/// The work area of the monitor containing physical point `p` (nearest fallback).
+pub fn monitor_work_at(p: (f64, f64)) -> RECT {
+    let pt = POINT { x: p.0.round() as i32, y: p.1.round() as i32 };
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let m = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(m, &mut mi).as_bool() {
+            return mi.rcWork;
+        }
+    }
+    primary_work()
+}
+
+/// Bounding box `(x, y, w, h)` of all monitors combined.
+pub fn virtual_bounds(mons: &[Monitor]) -> (f64, f64, f64, f64) {
+    let Some(first) = mons.first() else {
+        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN) as f64, GetSystemMetrics(SM_CYSCREEN) as f64) };
+        return (0.0, 0.0, sw, sh);
+    };
+    let mut l = first.x;
+    let mut t = first.y;
+    let mut r = first.x + first.w;
+    let mut b = first.y + first.h;
+    for m in &mons[1..] {
+        l = l.min(m.x);
+        t = t.min(m.y);
+        r = r.max(m.x + m.w);
+        b = b.max(m.y + m.h);
+    }
+    (l as f64, t as f64, (r - l) as f64, (b - t) as f64)
+}
+
+/// Largest contiguous multi-monitor band without dead zones, falling back
+/// to the primary monitor when monitors are staggered without a shared band.
+pub fn overview_rect(mons: &[Monitor]) -> (f64, f64, f64, f64) {
+    let Some(primary) = mons.iter().find(|m| m.primary).or_else(|| mons.first()) else {
+        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN) as f64, GetSystemMetrics(SM_CYSCREEN) as f64) };
+        return (0.0, 0.0, sw, sh);
+    };
+    if mons.len() <= 1 {
+        return primary.rect();
+    }
+    let min_h = mons.iter().map(|m| m.h as f64).fold(f64::MAX, f64::min);
+    let top = mons.iter().map(|m| m.y).max().unwrap_or(0) as f64;
+    let bot = mons.iter().map(|m| m.y + m.h).min().unwrap_or(0) as f64;
+    if bot - top >= min_h * 0.5 {
+        let mut by_x: Vec<&Monitor> = mons.iter().collect();
+        by_x.sort_by_key(|m| m.x);
+        let contiguous = by_x.windows(2).all(|w| w[0].x + w[0].w >= w[1].x);
+        if contiguous {
+            let min_x = by_x[0].x as f64;
+            let max_x = by_x.iter().map(|m| m.x + m.w).max().unwrap_or(0) as f64;
+            return (min_x, top, max_x - min_x, bot - top);
+        }
+    }
+    let min_w = mons.iter().map(|m| m.w as f64).fold(f64::MAX, f64::min);
+    let left = mons.iter().map(|m| m.x).max().unwrap_or(0) as f64;
+    let right = mons.iter().map(|m| m.x + m.w).min().unwrap_or(0) as f64;
+    if right - left >= min_w * 0.5 {
+        let mut by_y: Vec<&Monitor> = mons.iter().collect();
+        by_y.sort_by_key(|m| m.y);
+        let contiguous = by_y.windows(2).all(|w| w[0].y + w[0].h >= w[1].y);
+        if contiguous {
+            let min_y = by_y[0].y as f64;
+            let max_y = by_y.iter().map(|m| m.y + m.h).max().unwrap_or(0) as f64;
+            return (left, min_y, right - left, max_y - min_y);
+        }
+    }
+    primary.rect()
+}
+
 pub fn primary_work() -> RECT {
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe {
@@ -733,5 +858,27 @@ mod tests {
         let r = rect(1920 - 150, 100, 800, 600);
         assert!(reachable_on(&r, 1.0, &mons()[..1]));
         assert!(!reachable_on(&r, 2.0, &mons()[..1]));
+    }
+
+    fn mon(x: i32, y: i32, w: i32, h: i32, primary: bool) -> Monitor {
+        Monitor { x, y, w, h, work_x: x, work_y: y, work_w: w, work_h: h, scale: 1.0, primary }
+    }
+
+    #[test]
+    fn virtual_and_overview_rects_cover_side_by_side_and_stacked() {
+        let side = vec![mon(0, 0, 1920, 1080, true), mon(1920, 0, 1920, 1080, false)];
+        assert_eq!(virtual_bounds(&side), (0.0, 0.0, 3840.0, 1080.0));
+        assert_eq!(overview_rect(&side), (0.0, 0.0, 3840.0, 1080.0));
+
+        let mixed = vec![mon(0, 0, 1920, 1080, true), mon(-2560, -180, 2560, 1440, false)];
+        assert_eq!(virtual_bounds(&mixed), (-2560.0, -180.0, 4480.0, 1440.0));
+        assert_eq!(overview_rect(&mixed), (-2560.0, 0.0, 4480.0, 1080.0));
+
+        let stacked = vec![mon(0, 0, 1920, 1080, true), mon(0, -1080, 1920, 1080, false)];
+        assert_eq!(overview_rect(&stacked), (0.0, -1080.0, 1920.0, 2160.0));
+
+        // Diagonal monitors with no shared band fall back to primary.
+        let diag = vec![mon(0, 0, 1920, 1080, true), mon(1920, -1080, 1920, 1080, false)];
+        assert_eq!(overview_rect(&diag), (0.0, 0.0, 1920.0, 1080.0));
     }
 }
