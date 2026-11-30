@@ -170,6 +170,17 @@ pub struct Settings {
     /// once (see `migrate_keys`). Missing in a file means 0.
     #[serde(default)]
     pub keys_version: u32,
+    // ---- canvas touchpad model (gestures v2) ----------------------------------
+    /// Which touchpad scheme drives the canvas: two-finger pan and pinch with
+    /// four-finger drag, tap and spread, or the older three-finger one.
+    pub gesture_style: GestureStyle,
+    /// While a window is dragged on the canvas, the windows it runs into
+    /// slide out of its way.
+    pub push_aside: bool,
+    /// False only in files written before the canvas touchpad model; those
+    /// are brought over once on load (see `migrate_gestures`).
+    #[serde(default)]
+    pub gestures_v2: bool,
 }
 
 /// What a custom gesture does.
@@ -246,7 +257,9 @@ impl Default for Settings {
             three_tap: GestureAction::Nothing,
             hover_focus: true,
             peek: true,
-            live_windows: true,
+            // Off: in the overview a click steps into a window, which a live
+            // window would take for itself.
+            live_windows: false,
             canvas: true,
             tabs_by_title_bar: true,
             search_apps: true,
@@ -313,6 +326,9 @@ impl Default for Settings {
             key_layout_save: "Ctrl+Alt+Shift+S".into(),
             key_layout_n: "Ctrl+Alt+Shift+1".into(),
             keys_version: KEYS_VERSION,
+            gesture_style: GestureStyle::Canvas,
+            push_aside: false,
+            gestures_v2: true,
         }
     }
 }
@@ -430,6 +446,20 @@ impl Background {
     }
 }
 
+/// Which touchpad scheme drives the canvas.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureStyle {
+    /// Two fingers scroll and pinch the canvas (over a window at 1:1 they
+    /// stay the app's, except a pinch out); four fingers drag it from
+    /// anywhere, a four-finger tap is the overview, a spread Show Desktop.
+    #[default]
+    Canvas,
+    /// Three fingers pan and pinch from anywhere, two only over the canvas;
+    /// four-finger swipes and taps do what they're set to.
+    Classic,
+}
+
 /// The range a numeric setting may take and how far one stepper click moves it.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -521,7 +551,22 @@ impl Settings {
     /// Unreadable files fall back to the defaults; out-of-range values are
     /// pulled back into range.
     pub fn from_json(s: &str) -> Settings {
-        serde_json::from_str::<Settings>(s).map(|s| s.migrate_keys().sanitized()).unwrap_or_default()
+        // Both one-time migrations run, each guarded by its own marker; they
+        // touch different fields (gestures: style and live windows; keys:
+        // shortcuts), so neither undoes the other.
+        serde_json::from_str::<Settings>(s)
+            .map(|s| s.migrate_gestures().migrate_keys().sanitized())
+            .unwrap_or_default()
+    }
+
+    /// Settings from before the canvas touchpad model: a click in the
+    /// overview now steps into the window, so live windows (which would take
+    /// that click) go off; the style is the new default, Canvas.
+    fn migrate_gestures(self) -> Settings {
+        if self.gestures_v2 {
+            return self;
+        }
+        Settings { gestures_v2: true, gesture_style: GestureStyle::Canvas, live_windows: false, ..self }
     }
 
     pub fn to_json(&self) -> String {
@@ -634,6 +679,9 @@ mod tests {
             corner_tr: GestureAction::Nothing,
             corner_bl: GestureAction::TaskView,
             corner_br: GestureAction::ShowDesktop,
+            gesture_style: GestureStyle::Classic,
+            push_aside: true,
+            gestures_v2: true,
             desktop_on_canvas: false,
             takeover: true,
             // ---- Backgrounds and the How to use page ----
@@ -696,6 +744,7 @@ mod tests {
         let s = Settings::default();
         let mut keys: Vec<String> = Place::ALL.iter().map(|&p| s.key_place(p).clone()).collect();
         keys.extend([&s.key_overview, &s.key_find, &s.key_tidy, &s.key_quit, &s.key_next_tab, &s.key_prev_tab, &s.key_layout_save].into_iter().cloned());
+        keys.extend([&s.key_pip, &s.key_settings, &s.key_manual].into_iter().cloned());
         keys.extend((1..=9).map(|n| crate::hotkey::with_key(&s.key_tab_n, &n.to_string())));
         keys.extend((1..=9).map(|n| crate::hotkey::with_key(&s.key_layout_n, &n.to_string())));
         let n = keys.len();
@@ -703,6 +752,16 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), n);
+    }
+
+    #[test]
+    fn old_files_move_to_the_canvas_model_once() {
+        let old = Settings::from_json(r#"{ "live_windows": true, "three_finger": true }"#);
+        assert_eq!((old.gesture_style, old.live_windows, old.gestures_v2), (GestureStyle::Canvas, false, true));
+        assert!(old.three_finger);
+        // Once migrated, choices stick.
+        let now = Settings::from_json(r#"{ "gestures_v2": true, "live_windows": true, "gesture_style": "classic" }"#);
+        assert_eq!((now.gesture_style, now.live_windows), (GestureStyle::Classic, true));
     }
 
     #[test]

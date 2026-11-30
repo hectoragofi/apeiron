@@ -1,5 +1,6 @@
 //! Deciding what fingers on the touchpad mean: a pan or a pinch, from how
-//! the hand moved once it settled, not from the first few noisy frames.
+//! the hand moved once it settled, not from the first few noisy frames;
+//! and taps, fingers down and up again without going anywhere.
 //!
 //! Pure: frames in, camera motion out, so the tests can play gestures.
 
@@ -8,8 +9,13 @@ use std::time::{Duration, Instant};
 use crate::engine::touchpad::Contact;
 
 use super::{
-    FLICK_WINDOW, LIFT_HOLD, MAX_FLICK, PINCH_MIN, REST, SETTLE, SETTLE_FRAMES, START_SLOP, STILL_PX, WHEEL_IDLE_MS,
+    FLICK_WINDOW, LIFT_HOLD, MAX_FLICK, PINCH_MIN, REST, SETTLE, SETTLE_FRAMES, START_SLOP, STILL_PX, TAP_SLOP, TAP_TIME,
+    WHEEL_IDLE_MS,
 };
+
+/// A drag this close to an axis (tan of about 15 degrees) stays on it, when
+/// the gesture keeps drags level (`Gesture::level`).
+const LEVEL: f64 = 0.27;
 
 /// What a finger gesture does. Decided once the fingers have clearly started
 /// moving and kept until they lift: a drag never zooms and a pinch never
@@ -72,6 +78,12 @@ pub(super) struct Gesture {
     /// velocity: averaged over a window so one jumpy frame (two reports
     /// arriving together, a finger peeling off) can't throw the camera.
     trail: Vec<(Instant, f64, f64)>,
+    /// Set by the caller: a drag that starts near level or plumb stays so.
+    pub(super) level: bool,
+    /// The axis a level drag keeps to: (x moves, y moves).
+    axes: (bool, bool),
+    /// The pinch last decided spread the fingers apart (true) or together.
+    pub(super) opened: Option<bool>,
 }
 
 impl Gesture {
@@ -119,7 +131,7 @@ impl Gesture {
                 let old = self.trail.iter().filter(|&&(t, ..)| now - t > FLICK_WINDOW).count();
                 self.trail.drain(..old.saturating_sub(1));
                 self.last = Some(now);
-                Some(Motion::Pan(dx, dy))
+                Some(self.leveled(dx, dy))
             }
             GestureKind::Zoom => {
                 self.last = Some(now);
@@ -151,14 +163,50 @@ impl Gesture {
             GestureKind::Undecided => return None,
             GestureKind::Pan => {
                 let (b, c) = (centroid(&self.base), centroid(&self.prev));
-                Motion::Pan(c.0 - b.0, c.1 - b.1)
+                let (dx, dy) = (c.0 - b.0, c.1 - b.1);
+                self.axes = if !self.level {
+                    (true, true)
+                } else if dy.abs() <= LEVEL * dx.abs() {
+                    (true, false)
+                } else if dx.abs() <= LEVEL * dy.abs() {
+                    (false, true)
+                } else {
+                    (true, true)
+                };
+                self.leveled(dx, dy)
             }
-            GestureKind::Zoom => Motion::Zoom(ev.log_ratio.exp()),
+            GestureKind::Zoom => {
+                let f = ev.log_ratio.exp();
+                self.opened = Some(f > 1.0);
+                Motion::Zoom(f)
+            }
         };
         self.engaged = true;
         self.last = Some(now);
         self.trail.clear();
         Some(motion)
+    }
+
+    /// Something outside the fingers (the app's own pinch, seen as a
+    /// Ctrl+wheel) says this is a pinch: it is one from here on, with the
+    /// spread change so far applied at once.
+    pub(super) fn force_zoom(&mut self, now: Instant) -> Option<Motion> {
+        if self.kind == GestureKind::Zoom || self.prev.len() < 2 {
+            return None;
+        }
+        let ev = evidence(&self.base, &self.prev);
+        self.kind = GestureKind::Zoom;
+        self.engaged = true;
+        self.last = Some(now);
+        self.trail.clear();
+        self.opened = Some(ev.log_ratio > 0.0);
+        self.rebase(now);
+        Some(Motion::Zoom(ev.log_ratio.exp()))
+    }
+
+    fn leveled(&self, dx: f64, dy: f64) -> Motion {
+        let (x, y) = if self.level { self.axes } else { (true, true) };
+        Motion::Pan(if x { dx } else { 0.0 }, if y { dy } else { 0.0 })
     }
 
     fn rebase(&mut self, now: Instant) {
@@ -227,6 +275,59 @@ fn classify(ev: &Evidence) -> GestureKind {
         GestureKind::Pan
     } else {
         GestureKind::Undecided
+    }
+}
+
+/// Taps: fingers that come down and lift again quickly, having barely
+/// moved and never become a gesture. Judged once, when the first of them
+/// lifts, as a tap of as many fingers as were down together.
+#[derive(Default)]
+pub(super) struct Taps {
+    /// When the first finger of this touch came down.
+    down: Option<Instant>,
+    /// Most fingers down at once.
+    most: usize,
+    /// Where each finger landed.
+    landed: Vec<Contact>,
+    /// Farthest any finger got from where it landed (px).
+    travel: f64,
+    /// Already judged, or it moved the canvas.
+    spoiled: bool,
+}
+
+impl Taps {
+    /// One frame of fingers; `engaged` says they became a gesture. Returns
+    /// how many fingers tapped, once, when they do.
+    pub(super) fn feed(&mut self, now: Instant, fingers: &[Contact], engaged: bool) -> Option<usize> {
+        let n = fingers.len();
+        let mut tapped = None;
+        if n > 0 {
+            self.down.get_or_insert(now);
+            for f in fingers {
+                match self.landed.iter().find(|l| l.id == f.id) {
+                    Some(l) => self.travel = self.travel.max((f.x - l.x).hypot(f.y - l.y)),
+                    None => self.landed.push(*f),
+                }
+            }
+        }
+        self.spoiled |= engaged;
+        if n < self.most && !self.spoiled {
+            self.spoiled = true;
+            let quick = self.down.is_some_and(|t| now - t <= TAP_TIME);
+            if quick && self.travel < TAP_SLOP {
+                tapped = Some(self.most);
+            }
+        }
+        self.most = self.most.max(n);
+        if n == 0 {
+            *self = Taps::default();
+        }
+        tapped
+    }
+
+    /// The fingers are gone (frames stopped coming): a new touch begins.
+    pub(super) fn reset(&mut self) {
+        *self = Taps::default();
     }
 }
 
@@ -542,5 +643,126 @@ mod tests {
         assert!(!wheel_accepts(Some((true, t)), false, soon));
         assert!(!wheel_accepts(Some((false, t)), true, soon));
         assert!(wheel_accepts(Some((false, t)), true, later));
+    }
+
+    // ---- the canvas touchpad model: two and four fingers, and taps -----------
+
+    /// Two fingers `gap` px apart around `c`.
+    fn two(c: (f64, f64), gap: f64, i: usize) -> Vec<Contact> {
+        hand(&[(c.0 - gap / 2.0, c.1), (c.0 + gap / 2.0, c.1 + 4.0)], i)
+    }
+
+    /// A thumb low on the left and three fingers above, around `c`, the hand
+    /// opened by `scale`; `thumb` moves the thumb alone (a spread).
+    fn four(c: (f64, f64), scale: f64, thumb: f64, i: usize) -> Vec<Contact> {
+        let fingers = [(-35.0, -25.0), (0.0, -35.0), (35.0, -25.0)];
+        let mut pts: Vec<_> = fingers.iter().map(|&(x, y)| (c.0 + x * scale, c.1 + y * scale)).collect();
+        pts.insert(0, (c.0 - 70.0 * scale - thumb, c.1 + 45.0 * scale + thumb));
+        hand(&pts, i)
+    }
+
+    fn total_zoom(ms: &[Option<Motion>]) -> f64 {
+        ms.iter().flatten().map(|m| if let Motion::Zoom(f) = m { *f } else { 1.0 }).product()
+    }
+
+    #[test]
+    fn two_finger_scroll_pans_and_pinches_tell_their_direction() {
+        let scroll = (0..20).map(|i| two((300.0, 300.0 - 4.0 * i as f64), 50.0, i));
+        assert_eq!(decide(scroll), GestureKind::Pan);
+
+        // Fingers together: out of the window, onto the canvas.
+        let mut pad = Pad::new();
+        let ms = pad.feed_all((0..20).map(|i| two((300.0, 300.0), 120.0 - 3.0 * i as f64, i)));
+        assert_eq!((pad.g.kind, pad.g.opened), (GestureKind::Zoom, Some(false)));
+        assert!(total_zoom(&ms) < 0.8);
+
+        // Fingers apart: zooming in.
+        let mut pad = Pad::new();
+        pad.feed_all((0..20).map(|i| two((300.0, 300.0), 60.0 + 3.0 * i as f64, i)));
+        assert_eq!((pad.g.kind, pad.g.opened), (GestureKind::Zoom, Some(true)));
+    }
+
+    #[test]
+    fn four_finger_drag_pans() {
+        for (vx, vy) in [(4.0, 0.0), (0.0, -4.0), (3.0, 3.0)] {
+            let frames = (0..20).map(|i| four((400.0 + vx * i as f64, 300.0 + vy * i as f64), 1.0, 0.0, i));
+            assert_eq!(decide(frames), GestureKind::Pan, "{vx},{vy}");
+        }
+    }
+
+    #[test]
+    fn thumb_and_three_fingers_spreading_is_a_spread() {
+        // The thumb sweeps away while the fingers fan out a little.
+        let mut pad = Pad::new();
+        pad.feed_all((0..20).map(|i| four((400.0, 300.0), 1.0 + 0.01 * i as f64, 4.0 * i as f64, i)));
+        assert_eq!((pad.g.kind, pad.g.opened), (GestureKind::Zoom, Some(true)));
+        // The whole hand closing is a pinch together, not a spread.
+        let mut pad = Pad::new();
+        pad.feed_all((0..20).map(|i| four((400.0, 300.0), 1.0 - 0.025 * i as f64, 0.0, i)));
+        assert_eq!((pad.g.kind, pad.g.opened), (GestureKind::Zoom, Some(false)));
+    }
+
+    #[test]
+    fn a_level_drag_stays_level() {
+        let mut pad = Pad::new();
+        pad.g.level = true;
+        // Mostly sideways, wandering a little up.
+        let ms = pad.feed_all((0..30).map(|i| four((400.0 + 5.0 * i as f64, 300.0 - 0.8 * i as f64), 1.0, 0.0, i)));
+        assert_eq!(pad.g.kind, GestureKind::Pan);
+        assert!(ms.iter().flatten().all(|m| matches!(m, Motion::Pan(_, dy) if *dy == 0.0)), "{ms:?}");
+        // A diagonal goes where it goes.
+        let mut pad = Pad::new();
+        pad.g.level = true;
+        let ms = pad.feed_all((0..30).map(|i| four((400.0 + 4.0 * i as f64, 300.0 + 3.0 * i as f64), 1.0, 0.0, i)));
+        assert!(ms.iter().flatten().any(|m| matches!(m, Motion::Pan(_, dy) if *dy != 0.0)));
+    }
+
+    #[test]
+    fn a_hint_makes_resting_fingers_a_pinch() {
+        let mut pad = Pad::new();
+        pad.feed_all((0..6).map(|i| two((300.0, 300.0), 100.0 - 0.5 * i as f64, i)));
+        assert_eq!(pad.g.kind, GestureKind::Undecided);
+        let now = pad.now();
+        assert!(matches!(pad.g.force_zoom(now), Some(Motion::Zoom(_))));
+        assert!(pad.g.engaged);
+        let ms = pad.feed_all((6..20).map(|i| two((300.0, 300.0), 100.0 - 3.0 * i as f64, i)));
+        assert!(ms.iter().flatten().all(|m| matches!(m, Motion::Zoom(..))));
+        assert!(total_zoom(&ms) < 0.8);
+        // Already a pinch: nothing more to do.
+        assert_eq!(pad.g.force_zoom(pad.now()), None);
+    }
+
+    /// Feeds a touch to `Taps`, 8 ms a frame; returns the taps it saw.
+    fn taps(frames: impl IntoIterator<Item = Vec<Contact>>) -> Vec<usize> {
+        let (mut t, t0) = (Taps::default(), Instant::now());
+        frames.into_iter().enumerate().filter_map(|(i, f)| t.feed(t0 + FRAME * i as u32, &f, false)).collect()
+    }
+
+    #[test]
+    fn four_fingers_down_and_up_is_a_tap() {
+        // Landing over a few frames, still, then lifting one by one.
+        let full = |i| four((400.0, 300.0), 1.0, 0.0, i);
+        let frames = (0..3)
+            .map(|i| full(i)[..2 + i].to_vec())
+            .chain((3..12).map(full))
+            .chain([full(12)[..3].to_vec(), full(13)[..1].to_vec(), Vec::new()]);
+        assert_eq!(taps(frames), [4]);
+        // Three as well.
+        let frames = (0..10).map(|i| three((300.0, 300.0), 1.0, i)).chain([Vec::new()]);
+        assert_eq!(taps(frames), [3]);
+    }
+
+    #[test]
+    fn a_resting_hand_or_a_moving_one_is_no_tap() {
+        // Down for 0.5 s.
+        let frames = (0..60).map(|i| four((400.0, 300.0), 1.0, 0.0, i)).chain([Vec::new()]);
+        assert!(taps(frames).is_empty());
+        // Quick, but it went somewhere.
+        let frames = (0..12).map(|i| four((400.0 + 3.0 * i as f64, 300.0), 1.0, 0.0, i)).chain([Vec::new()]);
+        assert!(taps(frames).is_empty());
+        // A gesture took it.
+        let (mut t, t0) = (Taps::default(), Instant::now());
+        t.feed(t0, &four((400.0, 300.0), 1.0, 0.0, 0), true);
+        assert_eq!(t.feed(t0 + FRAME, &[], false), None);
     }
 }

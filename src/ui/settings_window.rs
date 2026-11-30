@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, Sho
 use super::theme;
 use crate::engine::placement::Place;
 use crate::hotkey;
-use crate::settings::{self, GestureAction, Limits, Settings};
+use crate::settings::{self, GestureAction, GestureStyle, Limits, Settings};
 use crate::slots::{self as layout_slots, Slots};
 use crate::shared::{Command, EngineHandle, Shared};
 
@@ -672,6 +672,42 @@ impl SettingsView {
         })
     }
 
+    /// A segmented control picking the touchpad scheme.
+    fn gesture_style(&self, value: GestureStyle, cx: &mut Context<Self>) -> Div {
+        let options = [("Canvas", GestureStyle::Canvas), ("Classic", GestureStyle::Classic)];
+        let segments = options.into_iter().enumerate().map(|(i, (name, option))| {
+            let on = option == value;
+            div()
+                .id(("gesture_style", i))
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .when(on, |d| d.bg(theme::color(theme::ACCENT)).text_color(theme::color(0xffffff)))
+                .when(!on, |d| {
+                    d.cursor_pointer().hover(|s| s.bg(theme::color(CONTROL_HOVER))).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| this.apply(cx, |s| s.gesture_style = option),
+                    ))
+                })
+                .child(name)
+        });
+        let hint = match value {
+            GestureStyle::Canvas => {
+                "Two fingers scroll and pinch the canvas; four fingers drag it from anywhere, tap for the overview, spread for the desktop."
+            }
+            GestureStyle::Classic => "Three fingers pan and pinch from anywhere; four-finger swipes do what they're set to below.",
+        };
+        row("Gestures", hint).child(
+            div()
+                .flex_none()
+                .flex()
+                .p(px(3.))
+                .gap(px(2.))
+                .rounded(px(8.))
+                .bg(theme::color(CONTROL))
+                .children(segments),
+        )
+    }
+
     /// A shortcut: its key caps in a button that records new ones.
     fn shortcut(&self, key: Key, s: &Settings, taken: &[String], cx: &mut Context<Self>) -> Div {
         let combo = key.get(s);
@@ -877,7 +913,23 @@ impl SettingsView {
 
     fn touchpad(&mut self, s: &Settings, cx: &mut Context<Self>) -> Vec<Div> {
         let times = |v: f64| format!("{v:.2}×");
+        let canvas = s.gesture_style == GestureStyle::Canvas;
+        let mut gestures = Vec::new();
+        if !canvas {
+            gestures.extend([
+                self.picker("four_up", "↑", "Four fingers up", s.four_up, |s| &mut s.four_up, cx),
+                self.picker("four_down", "↓", "Four fingers down", s.four_down, |s| &mut s.four_down, cx),
+                self.picker("four_left", "←", "Four fingers left", s.four_left, |s| &mut s.four_left, cx),
+                self.picker("four_right", "→", "Four fingers right", s.four_right, |s| &mut s.four_right, cx),
+            ]);
+        }
+        gestures.extend([
+            self.picker("four_tap", "◉", "Four-finger tap", s.four_tap, |s| &mut s.four_tap, cx),
+            self.picker("three_tap", "●", "Three-finger tap", s.three_tap, |s| &mut s.three_tap, cx),
+        ]);
         vec![
+            section("Style"),
+            card(vec![self.gesture_style(s.gesture_style, cx)]),
             section("Moving around"),
             card(vec![
                 self.toggle(
@@ -890,8 +942,12 @@ impl SettingsView {
                 ),
                 self.toggle(
                     "two",
-                    "Two fingers on the desktop",
-                    "Pan and pinch while the pointer is over empty canvas.",
+                    if canvas { "Two fingers on the canvas" } else { "Two fingers on the desktop" },
+                    if canvas {
+                        "Scroll and pinch the canvas over the desktop and in the overview. Over a window, pinch out to see the canvas."
+                    } else {
+                        "Pan and pinch while the pointer is over empty canvas."
+                    },
                     s.two_finger_canvas,
                     |s| &mut s.two_finger_canvas,
                     cx,
@@ -916,14 +972,7 @@ impl SettingsView {
             note(
                 "Four-finger gestures only reach Apeiron once Windows' own are off: Settings › Bluetooth & devices › Touchpad › Four-finger gestures › Nothing.",
             ),
-            card(vec![
-                self.picker("four_up", "↑", "Four fingers up", s.four_up, |s| &mut s.four_up, cx),
-                self.picker("four_down", "↓", "Four fingers down", s.four_down, |s| &mut s.four_down, cx),
-                self.picker("four_left", "←", "Four fingers left", s.four_left, |s| &mut s.four_left, cx),
-                self.picker("four_right", "→", "Four fingers right", s.four_right, |s| &mut s.four_right, cx),
-                self.picker("four_tap", "◉", "Four-finger tap", s.four_tap, |s| &mut s.four_tap, cx),
-                self.picker("three_tap", "●", "Three-finger tap", s.three_tap, |s| &mut s.three_tap, cx),
-            ]),
+            card(gestures),
         ]
     }
 
@@ -1107,9 +1156,17 @@ impl SettingsView {
                 self.toggle(
                     "window_snap",
                     "Snap windows while dragging",
-                    "Line edges up with neighbours. Hold Alt to drag freely.",
+                    "Line edges up with neighbours, and settle on the dots of the dot grid. Hold Alt to drag freely.",
                     s.window_snap,
                     |s| &mut s.window_snap,
+                    cx,
+                ),
+                self.toggle(
+                    "push_aside",
+                    "Windows push each other",
+                    "A dragged window slides the ones it runs into out of its way. Hold Alt to drag over them.",
+                    s.push_aside,
+                    |s| &mut s.push_aside,
                     cx,
                 ),
                 self.toggle(

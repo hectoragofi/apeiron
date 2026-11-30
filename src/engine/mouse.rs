@@ -6,8 +6,15 @@
 //! A low-level mouse hook on a thread of its own sees every event first. It
 //! only reads atomics and posts to the engine, so it always answers in time
 //! (Windows drops hooks that are slow).
+//!
+//! It also keeps an app's own pinch from fighting the canvas: Windows hands
+//! a touchpad pinch to most apps as Ctrl+wheel, and while two fingers over
+//! a window are being watched (see `set_pinch_guard`) a pinch out is the
+//! canvas's, not the app's.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU64, AtomicU8, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -36,6 +43,20 @@ pub const LIVE_EXIT: usize = 10;
 /// button came up.
 pub const TAB_MOVE: usize = 11;
 pub const TAB_UP: usize = 12;
+/// The app under two watched fingers was about to get a pinch out (a
+/// Ctrl+wheel toward the user), which was held back: the fingers pinch.
+pub const PINCH_OUT: usize = 13;
+
+/// What the hook does with Ctrl+wheel (a touchpad pinch, to most apps).
+pub const GUARD_OFF: u8 = 0;
+/// Two fingers over a window, not yet a gesture: a pinch out is held back
+/// and reported (`PINCH_OUT`); a pinch in still reaches the app.
+pub const GUARD_WATCH: u8 = 1;
+/// The canvas owns the pinch: every Ctrl+wheel is held back.
+pub const GUARD_OWN: u8 = 2;
+/// The guard lapses this long (ms) after the engine last renewed it, so
+/// fingers that left without a last frame can't hold an app's zoom back.
+const GUARD_LAPSE_MS: u64 = 300;
 
 /// How far (physical pixels) the cursor moves with the middle button down
 /// before it's a pan rather than a click.
@@ -83,6 +104,52 @@ static SWALLOWED: AtomicU8 = AtomicU8::new(0);
 /// A tab is being dragged: every move and the release go to the engine,
 /// whatever window the cursor is over.
 static TAB_DRAG: AtomicBool = AtomicBool::new(false);
+/// `GUARD_*`, and when it was last set (`ms_now`).
+static PINCH_GUARD: AtomicU8 = AtomicU8::new(GUARD_OFF);
+static PINCH_GUARD_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds on a clock both threads share.
+fn ms_now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Renewed by the engine on every touchpad frame (see `GUARD_*`).
+pub fn set_pinch_guard(state: u8) {
+    PINCH_GUARD_AT.store(ms_now(), Ordering::Release);
+    PINCH_GUARD.store(state, Ordering::Release);
+}
+
+/// A wheel event while the pinch guard is up: true holds it back.
+fn pinch_guarded(m: &MSLLHOOKSTRUCT) -> bool {
+    let state = PINCH_GUARD.load(Ordering::Acquire);
+    if state == GUARD_OFF {
+        return false;
+    }
+    let age = ms_now().saturating_sub(PINCH_GUARD_AT.load(Ordering::Acquire));
+    // Only a pinch comes with Ctrl down (Windows presses it for the app).
+    if age > GUARD_LAPSE_MS || unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } >= 0 {
+        return false;
+    }
+    let toward_user = ((m.mouseData >> 16) as u16 as i16) < 0;
+    guard_takes(state, toward_user).inspect(|&report| {
+        if report {
+            PINCH_GUARD.store(GUARD_OWN, Ordering::Release);
+            post(PINCH_OUT, pack(m.pt));
+        }
+    })
+    .is_some()
+}
+
+/// What the guard in `state` does with a pinch notch: None lets it through,
+/// Some(report) holds it back, reporting it as the start of a pinch out.
+fn guard_takes(state: u8, toward_user: bool) -> Option<bool> {
+    match state {
+        GUARD_OWN => Some(false),
+        GUARD_WATCH if toward_user => Some(true),
+        _ => None,
+    }
+}
 
 pub fn set_tab_drag(on: bool) {
     TAB_DRAG.store(on, Ordering::Release);
@@ -299,6 +366,9 @@ fn handle(m: &MSLLHOOKSTRUCT, msg: u32, injected: bool) -> bool {
             _ => {}
         }
     }
+    if msg == WM_MOUSEWHEEL && pinch_guarded(m) {
+        return true;
+    }
     if let Some((bit, false)) = button(msg) {
         if SWALLOWED.fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
             return true;
@@ -439,6 +509,17 @@ fn replay_middle_click() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pinch_guard_holds_back_only_what_the_canvas_owns() {
+        assert_eq!(guard_takes(GUARD_OFF, true), None);
+        // Watching: a pinch out is reported and held back, a pinch in is the app's.
+        assert_eq!(guard_takes(GUARD_WATCH, true), Some(true));
+        assert_eq!(guard_takes(GUARD_WATCH, false), None);
+        // Owned: both ways are the canvas's, and nothing more is reported.
+        assert_eq!(guard_takes(GUARD_OWN, true), Some(false));
+        assert_eq!(guard_takes(GUARD_OWN, false), Some(false));
+    }
 
     #[test]
     fn points_round_trip_signed() {
