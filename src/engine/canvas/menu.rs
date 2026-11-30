@@ -45,6 +45,8 @@ pub(super) enum MenuAction {
     Back,
     Pause,
     Settings,
+    /// Into a small live tile in a screen corner.
+    Pip(isize),
 }
 
 /// The items of a menu and, alongside, what each does (None for dividers).
@@ -116,6 +118,9 @@ impl Canvas {
                 m.item("Fill the screen", "", MenuAction::Fill(id, false));
                 m.item("Half the screen", "", MenuAction::Fill(id, true));
                 m.check("Always on top", on_top, MenuAction::OnTop(id, !on_top));
+                if self.can_pip(id) {
+                    m.item("Picture in Picture", &cfg.key_pip, MenuAction::Pip(id));
+                }
                 if stuck {
                     m.item("Unstick", "", MenuAction::Unstick(vec![id]));
                 }
@@ -272,6 +277,7 @@ impl Canvas {
             MenuAction::Back => self.leave_overview(),
             MenuAction::Pause => self.set_paused(!self.paused),
             MenuAction::Settings => self.shared.emit(UiEvent::OpenSettings),
+            MenuAction::Pip(id) => self.picture_in_picture(id),
         }
         self.dirty = true;
     }

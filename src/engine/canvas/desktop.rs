@@ -300,6 +300,11 @@ impl Canvas {
         if self.hidden_tab_activated(h) {
             return;
         }
+        // Likewise a window in picture in picture: back it comes.
+        self.raise_pips();
+        if self.pip_activated(h) {
+            return;
+        }
         // On the overlay (a live window clicked into, say): the focus ring
         // follows, the camera stays.
         if self.shown {
@@ -361,6 +366,7 @@ impl Canvas {
             crate::wallpaper::reload();
         }
         (self.sw, self.sh) = (sw, sh);
+        self.relayout_pips();
         self.shared.emit(UiEvent::Screen);
         self.update_view();
     }
@@ -414,6 +420,7 @@ impl Canvas {
     /// plain windows at 1:1, none left out of reach, the canvas desktop gone.
     pub(super) fn canvas_mode_changed(&mut self) {
         if !self.settings.canvas {
+            self.release_pips();
             if self.shown {
                 self.cancel_anim();
                 (self.cam_x, self.cam_y) = self.origin;
@@ -609,7 +616,7 @@ impl Canvas {
         let mut opened: Vec<isize> = Vec::new();
         let mut fresh = false;
         for h in wins::app_windows(false) {
-            if self.wins.iter().chain(&self.tabbed).any(|w| w.hwnd == h) {
+            if self.wins.iter().chain(&self.tabbed).any(|w| w.hwnd == h) || self.is_pipped(h.0 as isize) {
                 continue;
             }
             let Some(r) = wins::window_rect(h) else { continue };
@@ -713,7 +720,7 @@ impl Canvas {
         let mut arrived: Vec<isize> = Vec::new();
         let mut seen: Vec<bool> = Vec::new();
         for h in wins::app_windows(true) {
-            if self.is_hidden_tab(h.0 as isize) {
+            if self.is_hidden_tab(h.0 as isize) || self.is_pipped(h.0 as isize) {
                 continue;
             }
             let maximized = unsafe { IsZoomed(h).as_bool() };
@@ -994,6 +1001,8 @@ impl Canvas {
     /// The exit path: back to zoom 1 at the origin with real windows placed,
     /// the layout saved, the overlay down, and nothing left out of reach.
     fn go_home(&mut self, wait: bool) {
+        // Tiles go first: their windows back at their spots, to be placed.
+        self.release_pips();
         if self.shown || self.zoom != 1.0 {
             (self.cam_x, self.cam_y) = self.origin;
             self.zoom = 1.0;

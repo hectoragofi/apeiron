@@ -19,6 +19,8 @@ mod ipc;
 mod live;
 mod menu;
 mod peek;
+mod pip;
+mod pip_math;
 mod reserve;
 mod resize;
 mod search;
@@ -354,6 +356,8 @@ pub struct Canvas {
     ipc_settles: u64,
     /// The desktop's files, Show Desktop and takeover mode (see `desk`).
     desk: desk::DeskState,
+    /// Windows in picture in picture.
+    pip: pip::PipState,
 }
 
 impl Canvas {
@@ -439,6 +443,7 @@ impl Canvas {
             ipc_flags: (false, false),
             ipc_settles: 0,
             desk: desk::DeskState::default(),
+            pip: pip::PipState::default(),
         }
     }
 
@@ -573,6 +578,7 @@ impl Canvas {
                 self.stop_timer(TIMER_REFRESH);
                 self.refresh_since = None;
                 if self.attached && !self.quitting {
+                    self.prune_pips();
                     if self.shown {
                         self.adopt();
                     } else {
@@ -620,12 +626,13 @@ impl Canvas {
             (c.alt_tab, c.middle_pan, c.middle_click, c.mouse_back, c.mouse_forward) = (false, false, Nothing, Nothing, Nothing);
             (c.corner_tl, c.corner_tr, c.corner_bl, c.corner_br) = (Nothing, Nothing, Nothing, Nothing);
             (c.key_overview, c.key_find, c.key_tidy) = (String::new(), String::new(), String::new());
+            c.key_pip = String::new();
         }
         keys::set_switcher_enabled(cfg.alt_tab && !self.paused && !self.quitting);
         mouse::configure(&cfg, !self.paused && !self.quitting);
         let bound = [&cfg.key_overview, &cfg.key_find, &cfg.key_tidy, &cfg.key_quit]
             .into_iter()
-            .chain([&cfg.key_next_tab, &cfg.key_prev_tab, &cfg.key_tab_n])
+            .chain([&cfg.key_next_tab, &cfg.key_prev_tab, &cfg.key_tab_n, &cfg.key_pip])
             .chain([&cfg.key_settings, &cfg.key_manual])
             .map(|k| k.as_str())
             .collect::<Vec<_>>()
@@ -819,6 +826,8 @@ impl Canvas {
             resize_preview: self.resize_preview(),
             guides,
             generation: 0,
+            pips: self.pip_snaps(),
+            pip_hover: self.pip_hover(),
         });
     }
 

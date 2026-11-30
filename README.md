@@ -53,6 +53,7 @@ Middle click, the back/forward side buttons and the four screen corners can each
 | `Ctrl` `Alt` `T` | Tidy up |
 | `Ctrl` `Alt` `,` | Settings |
 | `Ctrl` `Alt` `/` | How to use: every gesture and key, acted out |
+| `Ctrl` `Alt` `P` | Picture in Picture: the window in front shrinks into a live tile in a corner |
 | `Ctrl` `Alt` `Q` | Quit |
 
 ## Features
@@ -65,6 +66,7 @@ Middle click, the back/forward side buttons and the four screen corners can each
 - **Search, labels and tidy** for when the canvas gets crowded.
 - **Your desktop on the canvas.** The files on your desktop lie on the canvas where the screen first was, and pan and zoom with everything else. Double-click opens, drag moves, `F2` or a slow second click renames, `Delete` sends to the Recycle Bin, right-click gives the usual Explorer menu, and dragging a file onto an app hands it over. **Show Desktop** (pick it for a gesture, mouse button or corner) flies there and, again, back. Turn it off in **Settings › General › Desktop**.
 - **Takeover mode** (off by default, **Settings › General › Desktop**): the taskbar auto-hides, `Win` `Tab` opens the overview, `Win` `D` is Show Desktop, and Windows' own three- and four-finger touchpad gestures are switched to Nothing so Apeiron gets them. The original settings are kept in `%APPDATA%\Apeiron\takeover.json` and put back when Apeiron quits, is paused, or crashes (the watchdog, the next start or `apeiron rescue` does it).
+- **Picture in Picture.** Any window (right-click it in the overview, or `Ctrl` `Alt` `P`) flies into a corner as a small live tile that stays above everything. Drag it to another corner, push it past a side edge to tuck it away, scroll on it to resize, click it to fly back.
 - **Tray icon, settings and autostart.**
 
 ## Install

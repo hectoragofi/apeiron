@@ -273,10 +273,12 @@ fn results(snap: &Snapshot, state: &SearchState, engine: &EngineHandle) -> Div {
     let rows = visible_lines(state).into_iter().filter_map(|line| match line {
         Line::Win(i) => {
             let id = state.results[i];
-            let (w, note) = match (snap.windows.iter().find(|w| w.id == id), hidden_tab(snap, id)) {
-                (Some(w), _) => (w, None),
-                (None, Some((w, _))) => (w, Some("tab")),
-                (None, None) => (snap.minimized.iter().find(|w| w.id == id)?, Some("minimized")),
+            let pip = snap.pips.iter().find(|p| p.info.id == id).map(|p| &p.info);
+            let (w, note) = match (snap.windows.iter().find(|w| w.id == id), hidden_tab(snap, id), pip) {
+                (Some(w), ..) => (w, None),
+                (None, Some((w, _)), _) => (w, Some("tab")),
+                (None, None, Some(w)) => (w, Some("picture in picture")),
+                (None, None, None) => (snap.minimized.iter().find(|w| w.id == id)?, Some("minimized")),
             };
             Some(result_row(w, note, i == state.selected, engine))
         }

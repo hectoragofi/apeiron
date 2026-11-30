@@ -219,6 +219,10 @@ impl Canvas {
         if self.add_pick(id) {
             return;
         }
+        if self.is_pipped(id) {
+            self.unpip(id, true);
+            return;
+        }
         if !self.shown {
             self.begin();
         }
@@ -245,7 +249,8 @@ impl Canvas {
         if self.pacer.pending() {
             self.update_view();
         }
-        let busy = self.anim.is_some() || self.resizing.is_some();
+        let pips = self.step_pips();
+        let busy = self.anim.is_some() || self.resizing.is_some() || pips;
         let holding = (self.gesture.engaged && self.fingers_down()) || self.drag.is_some();
         if !self.pacer.keep_going(busy, holding, Instant::now()) {
             self.ticker.stop();

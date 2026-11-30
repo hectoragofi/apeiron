@@ -130,6 +130,11 @@ impl Canvas {
             self.stop_timer(TIMER_SWITCH);
             if accept {
                 let id = sw.order[sw.sel];
+                // In picture in picture: it flies back from its tile.
+                if self.is_pipped(id) {
+                    self.unpip(id, true);
+                    return;
+                }
                 // A hidden tab: shown in its group's place first, never
                 // activated where it waits off screen.
                 if self.is_hidden_tab(id) {
@@ -175,11 +180,12 @@ impl Canvas {
         }
     }
 
-    /// Canvas windows first, then hidden tabs, then minimized windows, then
-    /// installed apps.
+    /// Canvas windows first, then hidden tabs and windows in picture in
+    /// picture, then minimized windows, then installed apps.
     fn ranked(&self, query: String) -> SearchState {
         let mut all = self.infos();
         all.extend(self.hidden_tab_infos());
+        all.extend(self.pip_infos());
         all.extend(self.minimized.iter().cloned());
         let results = search::rank(&query, &all);
         let launcher = self.cfg().search_apps;

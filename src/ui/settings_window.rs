@@ -210,10 +210,11 @@ enum Key {
     TabN,
     Settings,
     Manual,
+    Pip,
 }
 
 impl Key {
-    const ALL: [Key; 9] = [
+    const ALL: [Key; 10] = [
         Key::Overview,
         Key::Find,
         Key::Tidy,
@@ -223,6 +224,7 @@ impl Key {
         Key::TabN,
         Key::Settings,
         Key::Manual,
+        Key::Pip,
     ];
 
     fn field(self) -> fn(&mut Settings) -> &mut String {
@@ -236,6 +238,7 @@ impl Key {
             Key::TabN => |s| &mut s.key_tab_n,
             Key::Settings => |s| &mut s.key_settings,
             Key::Manual => |s| &mut s.key_manual,
+            Key::Pip => |s| &mut s.key_pip,
         }
     }
 
@@ -255,6 +258,7 @@ impl Key {
             Key::TabN => "key_tab_n",
             Key::Settings => "key_settings",
             Key::Manual => "key_manual",
+            Key::Pip => "key_pip",
         }
     }
 
@@ -269,6 +273,7 @@ impl Key {
             Key::TabN => "Go to tab 1 to 9",
             Key::Settings => "Settings",
             Key::Manual => "How to use",
+            Key::Pip => "Picture in Picture",
         }
     }
 
@@ -283,6 +288,7 @@ impl Key {
             Key::TabN => "These keys with 1 to 9 pick that tab in the group in front; 9 is the last.",
             Key::Settings => "Opens this window.",
             Key::Manual => "Opens the How to use page: every gesture and key.",
+            Key::Pip => "Shrinks the window in front into a live tile in a corner, or brings the last one back.",
         }
     }
 

@@ -137,6 +137,10 @@ pub struct Settings {
     /// Opens the settings window, and its How to use page.
     pub key_settings: String,
     pub key_manual: String,
+    // ---- picture in picture ----
+    /// Shrinks the window in front into a live tile in a screen corner (or
+    /// brings the newest tile back when there's none).
+    pub key_pip: String,
 }
 
 /// What a custom gesture does.
@@ -257,6 +261,8 @@ impl Default for Settings {
             bg_dim: 0.3,
             key_settings: "Ctrl+Alt+,".into(),
             key_manual: "Ctrl+Alt+/".into(),
+            // ---- picture in picture ----
+            key_pip: "Ctrl+Alt+P".into(),
         }
     }
 }
@@ -408,6 +414,7 @@ impl Settings {
             bg_dim: BG_DIM.clamp(self.bg_dim, d.bg_dim),
             key_settings: crate::hotkey::normalized(&self.key_settings),
             key_manual: crate::hotkey::normalized(&self.key_manual),
+            key_pip: crate::hotkey::normalized(&self.key_pip),
             ..self
         }
     }
@@ -484,6 +491,7 @@ mod tests {
             bg_dim: 0.4,
             key_settings: String::new(),
             key_manual: "Ctrl+Alt+/".into(),
+            key_pip: "Ctrl+Alt+F9".into(),
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&Settings::default().to_json()), Settings::default());
