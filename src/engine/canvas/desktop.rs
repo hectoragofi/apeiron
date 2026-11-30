@@ -381,6 +381,7 @@ impl Canvas {
         self.gesture = Gesture::default();
         self.pending_focus = None;
         self.go_home(true);
+        crate::takeover::restore_all();
     }
 
     /// Lets go of a minimized or hidden window's spot: its placeholder goes,
@@ -400,13 +401,11 @@ impl Canvas {
         self.keys_applied = None;
         self.apply_keys();
         if paused {
-            if self.overview {
-                self.leave_overview();
-            } else if self.shown && !self.anim.as_ref().is_some_and(|a| a.commit) {
-                // Mid-gesture: land where the camera is rather than undo it.
-                self.land(self.cam_x, self.cam_y, None);
-            }
+            // Off from the tray: every window back at 1:1, none out of reach.
+            let n = self.all_back_on_screen();
+            log!("paused ({n} windows brought on screen)");
         }
+        self.sync_system();
         self.show_bg();
         self.dirty = true;
     }
@@ -977,6 +976,8 @@ impl Canvas {
     /// shut down.
     pub(super) fn quit(&mut self) {
         self.quitting = true;
+        self.sync_system();
+        crate::takeover::restore_all();
         keys::set_switcher_enabled(false);
         mouse::configure(&self.cfg(), false);
         self.cancel_anim();

@@ -126,6 +126,7 @@ fn quit(engine: &EngineHandle) {
         std::thread::sleep(QUIT_GRACE);
         log!("engine didn't quit; rescuing windows and exiting");
         crate::engine::wins::rescue_all();
+        crate::takeover::restore_all();
         std::process::exit(0);
     });
     if let Err(e) = spawned {

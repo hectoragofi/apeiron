@@ -710,6 +710,25 @@ impl SettingsView {
                 |s| &mut s.canvas,
                 cx,
             )]),
+            section("Desktop"),
+            card(vec![
+                self.toggle(
+                    "desktop_on_canvas",
+                    "Desktop files on the canvas",
+                    "The files on your desktop lie on the canvas, where the screen first was, and pan and zoom with it. Double-click to open, drag to move, F2 to rename, right-click for the usual menu. Windows' own desktop icons hide meanwhile.",
+                    s.desktop_on_canvas,
+                    |s| &mut s.desktop_on_canvas,
+                    cx,
+                ),
+                self.toggle(
+                    "takeover",
+                    "Take over from Windows",
+                    "The taskbar hides until you point at the bottom of the screen, Win+Tab opens the overview, Win+D shows the desktop on the canvas, and Windows' own three- and four-finger touchpad gestures turn off so Apeiron gets them. Everything goes back as it was when Apeiron quits or is paused.",
+                    s.takeover,
+                    |s| &mut s.takeover,
+                    cx,
+                ),
+            ]),
             section("Startup"),
             card(vec![
                 self.toggle("autostart", "Start with Windows", "Apeiron opens when you sign in.", s.autostart, |s| &mut s.autostart, cx),

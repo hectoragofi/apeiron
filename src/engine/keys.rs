@@ -126,6 +126,9 @@ fn tap_mask_key() {
 unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        if takeover(k, wp.0 as u32) {
+            return LRESULT(1);
+        }
         if launcher(k, wp.0 as u32) {
             return LRESULT(1);
         }
@@ -137,6 +140,50 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
     }
     CallNextHookEx(None, code, wp, lp)
+}
+
+// ---- takeover mode ---------------------------------------------------------
+
+/// `WM_APP_TAKEOVER` codes.
+pub const TAKEOVER_TAB: usize = 0;
+pub const TAKEOVER_D: usize = 1;
+
+/// Takeover mode is on: Win+Tab and Win+D are Apeiron's.
+static TAKEOVER: AtomicBool = AtomicBool::new(false);
+/// The key (Tab or D) whose press was taken, so its release is too.
+static TAKEN: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_takeover(on: bool) {
+    TAKEOVER.store(on, Ordering::Release);
+}
+
+/// In takeover mode, Win+Tab opens the overview and Win+D shows the
+/// canvas desktop instead of Windows' own. True swallows the key.
+fn takeover(k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
+    if k.dwExtraInfo == OWN_KEYS || k.flags.contains(LLKHF_INJECTED) {
+        return false;
+    }
+    let vk = VIRTUAL_KEY(k.vkCode as u16);
+    let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if !down {
+        // The release of a key whose press was taken.
+        return TAKEN.compare_exchange(vk.0 as u8, 0, Ordering::AcqRel, Ordering::Acquire).is_ok();
+    }
+    if !TAKEOVER.load(Ordering::Acquire) || !matches!(vk, VK_TAB | VK_D) {
+        return false;
+    }
+    let held = |v: VIRTUAL_KEY| unsafe { GetAsyncKeyState(v.0 as i32) } < 0;
+    if !(held(VK_LWIN) || held(VK_RWIN)) || [VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(held) {
+        return false;
+    }
+    // Auto-repeat: still ours, but only the first press acts.
+    if TAKEN.swap(vk.0 as u8, Ordering::AcqRel) != vk.0 as u8 {
+        // Windows saw the Windows key go down and nothing else: it would
+        // open Start when it comes up. An unassigned key in between stops that.
+        send_keys(&[(VIRTUAL_KEY(VK_MASK), false), (VIRTUAL_KEY(VK_MASK), true)]);
+        post(super::WM_APP_TAKEOVER, if vk == VK_TAB { TAKEOVER_TAB } else { TAKEOVER_D });
+    }
+    true
 }
 
 // ---- the launcher ----------------------------------------------------------
