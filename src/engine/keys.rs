@@ -13,7 +13,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{
-    HOTKEY_FIND, HOTKEY_NEXT_TAB, HOTKEY_OVERVIEW, HOTKEY_PREV_TAB, HOTKEY_QUIT, HOTKEY_TAB_1, HOTKEY_TIDY, WM_APP_SWITCH,
+    HOTKEY_FIND, HOTKEY_NEXT_TAB, HOTKEY_OVERVIEW, HOTKEY_PIP, HOTKEY_PREV_TAB, HOTKEY_QUIT, HOTKEY_TAB_1, HOTKEY_TIDY,
+    WM_APP_SWITCH,
     WM_APP_SWITCH_END, WM_APP_TYPE,
 };
 use crate::settings::Settings;
@@ -52,6 +53,7 @@ pub fn register_hotkeys(hwnd: HWND, s: &Settings, suspended: bool) -> Vec<String
         (HOTKEY_QUIT, s.key_quit.clone(), s.key_quit.clone()),
         (HOTKEY_NEXT_TAB, s.key_next_tab.clone(), s.key_next_tab.clone()),
         (HOTKEY_PREV_TAB, s.key_prev_tab.clone(), s.key_prev_tab.clone()),
+        (HOTKEY_PIP, s.key_pip.clone(), s.key_pip.clone()),
     ];
     // One setting, nine keys: its modifiers with 1 to 9. A refusal is
     // reported under the setting.

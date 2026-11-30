@@ -60,6 +60,8 @@ pub const HOTKEY_PREV_TAB: i32 = 21;
 /// Tab 1 of the group in front; up to `+ 8` for tab 9 (the last).
 pub const HOTKEY_TAB_1: i32 = 31;
 const HOTKEY_TAB_9: i32 = HOTKEY_TAB_1 + 8;
+/// Picture in picture for the window in front.
+pub const HOTKEY_PIP: i32 = 45;
 
 /// Retries draining commands that arrived while the canvas was busy.
 const TIMER_DRAIN: usize = 50;
@@ -350,6 +352,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 HOTKEY_NEXT_TAB => c.step_tabs(1),
                 HOTKEY_PREV_TAB => c.step_tabs(-1),
                 k @ HOTKEY_TAB_1..=HOTKEY_TAB_9 => c.jump_to_tab((k - HOTKEY_TAB_1) as usize + 1),
+                HOTKEY_PIP => c.pip_key(),
                 _ => {}
             });
             return LRESULT(0);

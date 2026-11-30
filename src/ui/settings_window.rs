@@ -168,10 +168,11 @@ enum Key {
     NextTab,
     PrevTab,
     TabN,
+    Pip,
 }
 
 impl Key {
-    const ALL: [Key; 7] = [Key::Overview, Key::Find, Key::Tidy, Key::Quit, Key::NextTab, Key::PrevTab, Key::TabN];
+    const ALL: [Key; 8] = [Key::Overview, Key::Find, Key::Tidy, Key::Quit, Key::NextTab, Key::PrevTab, Key::TabN, Key::Pip];
 
     fn field(self) -> fn(&mut Settings) -> &mut String {
         match self {
@@ -182,6 +183,7 @@ impl Key {
             Key::NextTab => |s| &mut s.key_next_tab,
             Key::PrevTab => |s| &mut s.key_prev_tab,
             Key::TabN => |s| &mut s.key_tab_n,
+            Key::Pip => |s| &mut s.key_pip,
         }
     }
 
@@ -199,6 +201,7 @@ impl Key {
             Key::NextTab => "key_next_tab",
             Key::PrevTab => "key_prev_tab",
             Key::TabN => "key_tab_n",
+            Key::Pip => "key_pip",
         }
     }
 
@@ -211,6 +214,7 @@ impl Key {
             Key::NextTab => "Next tab",
             Key::PrevTab => "Previous tab",
             Key::TabN => "Go to tab 1 to 9",
+            Key::Pip => "Picture in Picture",
         }
     }
 
@@ -223,6 +227,7 @@ impl Key {
             Key::NextTab => "In the tab group in front, wrapping around.",
             Key::PrevTab => "In the tab group in front, wrapping around.",
             Key::TabN => "These keys with 1 to 9 pick that tab in the group in front; 9 is the last.",
+            Key::Pip => "Shrinks the window in front into a live tile in a corner, or brings the last one back.",
         }
     }
 

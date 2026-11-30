@@ -92,6 +92,8 @@ impl Canvas {
         for i in (0..self.wins.len()).rev() {
             self.register(i);
         }
+        // Tiles float above the overlay too.
+        self.raise_pips();
         self.update_view();
     }
 

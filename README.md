@@ -51,6 +51,7 @@ Middle click, the back/forward side buttons and the four screen corners can each
 | `Ctrl` `Alt` `Z` | Overview: fit everything, or zoom back in |
 | `Ctrl` `Alt` `F` | Find a window |
 | `Ctrl` `Alt` `T` | Tidy up |
+| `Ctrl` `Alt` `P` | Picture in Picture: the window in front shrinks into a live tile in a corner |
 | `Ctrl` `Alt` `Q` | Quit |
 
 ## Features
@@ -61,6 +62,7 @@ Middle click, the back/forward side buttons and the four screen corners can each
 - **Smart camera.** Flicks stop on the next window, landing frames the window you land on, pinches snap to fit a window or group, and zoomed-out pans settle on groups. Each one can be turned off in Settings.
 - **Remembers your layout** between sessions. Or tidy everything into rows on every start (**Settings › Canvas › Tidy up on launch**).
 - **Search, labels and tidy** for when the canvas gets crowded.
+- **Picture in Picture.** Any window (right-click it in the overview, or `Ctrl` `Alt` `P`) flies into a corner as a small live tile that stays above everything. Drag it to another corner, push it past a side edge to tuck it away, scroll on it to resize, click it to fly back.
 - **Tray icon, settings and autostart.**
 
 ## Install

@@ -11,6 +11,7 @@ pub mod labels;
 pub mod menu;
 pub mod minimap;
 pub mod motion;
+pub mod pip;
 pub mod search;
 pub mod settings_window;
 pub mod strips;
@@ -129,6 +130,7 @@ pub fn run(shared: Shared, engine: EngineHandle, ui_rx: async_channel::Receiver<
             let mut menu_shown = None;
             let mut strips: Vec<strips::Strip> = Vec::new();
             let mut hint: Option<strips::Hint> = None;
+            let mut pip_bar: Option<pip::PipBar> = None;
             let mut map = map;
             while let Ok(event) = ui_rx.recv().await {
                 if event == UiEvent::Screen {
@@ -190,6 +192,16 @@ pub fn run(shared: Shared, engine: EngineHandle, ui_rx: async_channel::Receiver<
                             }
                         });
                         strip_paint.extend(strips[..n].iter().map(|s| s.hwnd));
+                    }
+                    // The bar over the picture-in-picture tile under the mouse.
+                    if pip::wanted(&snap) && pip_bar.is_none() {
+                        let _ = cx.update(|cx| pip_bar = pip::open(cx, &shared));
+                    }
+                    if let Some(b) = pip_bar.as_mut() {
+                        if b.place(&snap) {
+                            let _ = cx.update(|cx| b.handle.update(cx, |_, _, cx| cx.notify()));
+                            strip_paint.push(b.hwnd);
+                        }
                     }
                     if let Some(m) = map.as_mut() {
                         if m.place(&snap, shared.settings().show_minimap) {

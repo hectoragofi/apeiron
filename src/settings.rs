@@ -109,6 +109,10 @@ pub struct Settings {
     pub corner_tr: GestureAction,
     pub corner_bl: GestureAction,
     pub corner_br: GestureAction,
+    // ---- picture in picture ----
+    /// Shrinks the window in front into a live tile in a screen corner (or
+    /// brings the newest tile back when there's none).
+    pub key_pip: String,
 }
 
 /// What a custom gesture does.
@@ -216,6 +220,8 @@ impl Default for Settings {
             corner_tr: GestureAction::Nothing,
             corner_bl: GestureAction::Nothing,
             corner_br: GestureAction::Nothing,
+            // ---- picture in picture ----
+            key_pip: "Ctrl+Alt+P".into(),
         }
     }
 }
@@ -342,6 +348,7 @@ impl Settings {
             key_next_tab: crate::hotkey::normalized(&self.key_next_tab),
             key_prev_tab: crate::hotkey::normalized(&self.key_prev_tab),
             key_tab_n: crate::hotkey::with_key(&self.key_tab_n, "1"),
+            key_pip: crate::hotkey::normalized(&self.key_pip),
             ..self
         }
     }
@@ -406,6 +413,7 @@ mod tests {
             corner_tr: GestureAction::Nothing,
             corner_bl: GestureAction::TaskView,
             corner_br: GestureAction::ShowDesktop,
+            key_pip: "Ctrl+Alt+F9".into(),
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&Settings::default().to_json()), Settings::default());
