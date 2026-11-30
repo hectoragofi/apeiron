@@ -427,6 +427,11 @@ const GRAB_W: i32 = 100;
 const GRAB_H: i32 = 8;
 
 /// Each monitor's full rect and work area, physical pixels.
+/// Whether any part of `r` is on a monitor (so the user can see it).
+pub fn on_screen(r: &RECT) -> bool {
+    monitors().iter().any(|(m, _)| r.left < m.right && m.left < r.right && r.top < m.bottom && m.top < r.bottom)
+}
+
 fn monitors() -> Vec<(RECT, RECT)> {
     unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
         let v = &mut *(lp.0 as *mut Vec<(RECT, RECT)>);

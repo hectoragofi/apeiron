@@ -712,6 +712,7 @@ impl Canvas {
         let mut kinds = Vec::new();
         let mut returned: Vec<isize> = Vec::new();
         let mut arrived: Vec<isize> = Vec::new();
+        let mut seen: Vec<bool> = Vec::new();
         for h in wins::app_windows(true) {
             if self.is_hidden_tab(h.0 as isize) {
                 continue;
@@ -747,6 +748,7 @@ impl Canvas {
                 _ => (self.cam_x + r.left as f64, self.cam_y + r.top as f64, (!live).then_some(r)),
             };
             kinds.push(if startup && known.is_none() && back.is_none() { Kind::New } else { Kind::Known });
+            seen.push(wins::on_screen(&r));
             let inset = match known {
                 Some(o) if o.w == w && o.h == hgt => o.inset,
                 _ => wins::frame_inset(h, &r),
@@ -813,6 +815,12 @@ impl Canvas {
             }
             next[i].x = x;
         }
+        // Windows the user could see stay in front of ones they couldn't:
+        // a neighbour half off screen may overlap, out of sight, a window
+        // that is higher in the real z-order (one last worked live in the
+        // overview, say), and zooming out would bring that overlap into view
+        // with the neighbour suddenly behind.
+        let next = seen_first(next, &seen);
         let old = std::mem::take(&mut self.wins);
         let gone: Vec<Win> = old.into_iter().filter(|o| !next.iter().any(|n| n.hwnd == o.hwnd)).collect();
         self.wins = next;
@@ -1051,6 +1059,18 @@ impl Canvas {
     }
 }
 
+/// `v` (topmost first) with the entries marked `seen` moved in front of the
+/// rest, each group keeping its order.
+fn seen_first<T>(v: Vec<T>, seen: &[bool]) -> Vec<T> {
+    let mut front = Vec::with_capacity(v.len());
+    let mut back = Vec::new();
+    for (t, &s) in v.into_iter().zip(seen) {
+        if s { front.push(t) } else { back.push(t) }
+    }
+    front.extend(back);
+    front
+}
+
 /// Overlap beyond a few pixels of shadow/border.
 fn overlaps(a: (f64, f64, f64, f64), b: &Win) -> bool {
     const SLACK: f64 = 8.0;
@@ -1068,6 +1088,15 @@ fn refresh_delay(since: Instant, now: Instant, settle_ms: u32, max_ms: u32) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seen_windows_stack_above_unseen_ones() {
+        // Real z-order: a, c (off screen), b (half on screen), d (off screen).
+        let got = seen_first(vec!['a', 'c', 'b', 'd'], &[true, false, true, false]);
+        assert_eq!(got, vec!['a', 'b', 'c', 'd']);
+        assert_eq!(seen_first(vec![1, 2, 3], &[false, false, false]), vec![1, 2, 3]);
+        assert_eq!(seen_first(Vec::<u8>::new(), &[]), Vec::<u8>::new());
+    }
 
     #[test]
     fn refresh_waits_to_settle_but_not_forever() {
