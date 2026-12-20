@@ -228,7 +228,7 @@ impl Canvas {
 
 /// A `w` x `h` spot right of everything `taken` and of the current view
 /// `[x, y, w, h]`, its top level with the highest of them.
-fn free_spot(taken: &[Rect], view: Rect, w: f64, h: f64) -> Rect {
+pub(super) fn free_spot(taken: &[Rect], view: Rect, w: f64, h: f64) -> Rect {
     let all = taken.iter().chain(std::iter::once(&view));
     let right = all.clone().map(|r| r[0] + r[2]).fold(f64::MIN, f64::max);
     let top = all.map(|r| r[1]).fold(f64::MAX, f64::min);

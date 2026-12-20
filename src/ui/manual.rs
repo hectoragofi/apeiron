@@ -171,7 +171,7 @@ pub const MANUAL: &[Chapter] = &[
             gesture("Double-click a window", "Brings it to the middle, then steps in.", Gesture::DoubleClick),
             keys("Step into the window under the pointer", "Enter"),
             keys("Back to where you were", "Esc"),
-            keys("Peek at a window full size while held", "Space"),
+            keys("Peek at a window full size while held (turn on in Settings)", "Space"),
             keys("Close the selected windows", "Delete"),
             keys("Add a window to the selection", "Ctrl+Click"),
             keys("Drag a window freely: no snapping, pushing or grid", "Alt+Drag"),
@@ -217,7 +217,7 @@ pub const MANUAL: &[Chapter] = &[
         title: "Tabs",
         intro: "Windows can share one spot as tabs.",
         entries: &[
-            text("Make tabs", "Drag a window by its title bar onto another window's title bar."),
+            text("Make tabs", "Drag a window by its title bar onto another window's title bar (off by default: Settings › Tabs)."),
             setting("Next tab", |s| s.key_next_tab.clone()),
             setting("Previous tab", |s| s.key_prev_tab.clone()),
             setting("Go to tab 1 to 9 (9 is the last)", |s| tab_range(&s.key_tab_n)),

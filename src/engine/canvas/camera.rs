@@ -89,8 +89,11 @@ impl Canvas {
         let (wx, wy) = (tx + p.0 / self.zoom, ty + p.1 / self.zoom);
         let (mut x, mut y, mut focus) = (wx - p.0, wy - p.1, focus);
         if focus.is_none() && self.search.is_none() && self.cfg().land_framed {
-            if let Some(((fx, fy), i)) = snap::framing(&self.vis_rects(), (x + mx, y + my, mw, mh)) {
-                (x, y, focus) = (fx - mx, fy - my, Some(self.wins[i].hwnd));
+            // The desktop's box frames like a window (with nothing to focus).
+            let mut rects = self.vis_rects();
+            rects.extend(self.desk_rect());
+            if let Some(((fx, fy), i)) = snap::framing(&rects, (x + mx, y + my, mw, mh)) {
+                (x, y, focus) = (fx - mx, fy - my, self.wins.get(i).map(|w| w.hwnd));
             }
         }
         self.animate_to(x, y, 1.0, true, focus);
@@ -120,8 +123,9 @@ impl Canvas {
             // A pinch zooms about the cursor, so that's what it's after.
             let p = cursor();
             let at = (tx + p.0 / self.zoom, ty + p.1 / self.zoom);
+            let desk: Vec<snap::Rect> = self.desk_rect().into_iter().collect();
             let local: Vec<snap::Rect> =
-                rects.iter().chain(&groups).copied().filter(|&r| snap::contains(r, at)).collect();
+                rects.iter().chain(&groups).chain(&desk).copied().filter(|&r| snap::contains(r, at)).collect();
             if let Some((r, z)) = snap::zoom_fit(&local, self.zoom, (mw, mh), FIT_MARGIN, MIN_ZOOM, 1.0 - SNAP) {
                 let (x, y) = snap::centred(r, (mw / z, mh / z));
                 return Some((x - mx / z, y - my / z, z));
@@ -166,15 +170,34 @@ impl Canvas {
             self.leave_overview();
             return;
         }
+        // Everything is minimized: bring it back first. The windows show up
+        // at 1:1 and the next press opens the overview with them in it.
+        if !self.shown && self.wins.is_empty() && !wins::minimized_windows().is_empty() {
+            self.revive_minimized();
+            return;
+        }
         if !self.shown && self.nothing_to_show() {
             return;
         }
         // Mid-gesture or settling counts as "not in the overview": zoom out
         // from wherever the camera is.
         self.begin();
-        let Some(b) = self.bounds() else { return };
+        let moves = self.spread_overlaps();
+        let Some(b) = self.bounds().map(|b| self.with_desk(b)) else { return };
         let (cx, cy, z) = self.frame(b);
         self.animate_to(cx, cy, z, false, None);
+        if let Some(a) = self.anim.as_mut() {
+            // The glides start from where the windows were.
+            for &(id, from, _) in &moves {
+                if let Some(w) = self.wins.iter_mut().find(|w| w.id() == id) {
+                    (w.x, w.y) = from;
+                }
+            }
+            a.moves = moves;
+        }
+        // Minimized windows have no live thumbnail: bring them back so the
+        // overview shows every window.
+        self.revive_minimized();
         self.enter_overview();
     }
 

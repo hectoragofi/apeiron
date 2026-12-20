@@ -497,7 +497,7 @@ impl Canvas {
                 }
                 // One window dragged by itself onto another's title bar or
                 // label joins its tabs.
-                let drop = if group.len() == 1 { self.tab_drop_at(p, id) } else { None };
+                let drop = if group.len() == 1 && self.cfg().tabs_by_title_bar { self.tab_drop_at(p, id) } else { None };
                 if let Some(d) = self.drag.as_mut() {
                     (d.nudge, d.guides, d.tab_drop) = (nudge, guides, drop);
                 }
@@ -519,6 +519,12 @@ impl Canvas {
             // catches up with the last size.
             r.until = Some(Instant::now() + RESIZE_TAIL);
             self.follow_resize();
+        }
+        // A click on the desktop box's empty floor goes to it, as a click on
+        // a window does (the box that began as a selection box, unmoved).
+        if d.marquee.is_some() && d.moved < 4.0 && !d.additive && self.overview && self.desk_body_at(d.last) {
+            self.desk_fly();
+            return;
         }
         if d.marquee.is_some() || d.resize != 0 {
             return;
@@ -668,7 +674,10 @@ impl Canvas {
     }
 
     fn set_hover(&mut self, p: (f64, f64)) {
-        let edge = self.edge_at(p).map_or(0, |(_, e)| e);
+        let edge = match self.edge_at(p) {
+            Some((_, e)) => e,
+            None => self.desk_edge_at(p),
+        };
         if edge != self.hover_edge {
             self.hover_edge = edge;
             self.dirty = true;

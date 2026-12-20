@@ -201,6 +201,15 @@ pub fn set_tab_drag(on: bool) {
 pub fn configure(s: &Settings, enabled: bool) {
     let bound = |a: GestureAction| a != GestureAction::Nothing;
     ENABLED.store(enabled, Ordering::Release);
+    // The hook ignores the mouse while disabled, so a middle button released
+    // meanwhile would leave a pan stuck on: end it here.
+    if !enabled {
+        let was = MIDDLE.swap(0, Ordering::AcqRel);
+        if was == 2 {
+            let p = POINT { x: DOWN_X.load(Ordering::Acquire), y: DOWN_Y.load(Ordering::Acquire) };
+            post(PAN_END, pack(p));
+        }
+    }
     MIDDLE_PAN.store(s.middle_pan, Ordering::Release);
     MIDDLE_CLICK_BOUND.store(bound(s.middle_click), Ordering::Release);
     BACK_BOUND.store(bound(s.mouse_back), Ordering::Release);
@@ -533,6 +542,9 @@ fn hot_corner(p: POINT) {
     let (kind, _, _) = get(idx);
     let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
     if held {
+        // A drag ending in the corner mustn't fire it on the next free move:
+        // count it as entered, so it re-arms only after the cursor leaves.
+        IN_CORNER.store(idx as u8 + 1, Ordering::Release);
         return;
     }
     IN_CORNER.store(idx as u8 + 1, Ordering::Release);

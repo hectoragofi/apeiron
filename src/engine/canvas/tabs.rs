@@ -432,6 +432,11 @@ impl Canvas {
     pub(super) fn ungroup_tabs(&mut self, id: isize) {
         let Some(g) = self.tab_group(id) else { return };
         self.unsplit(g);
+        // The hidden tabs sit where the group was when they were last
+        // switched away: bring them to where it is now (it may have been
+        // moved by hand since), then cascade from there.
+        self.refresh_tab_spots();
+        let (sx, sy, _, _) = self.tabs[g].spot;
         let group = self.tabs.remove(g);
         let mut n = 1.0;
         for m in group.ids {
@@ -439,6 +444,8 @@ impl Canvas {
                 let mut w = self.tabbed.remove(k);
                 if let Some((prev, _)) = group.zoom {
                     fit(&mut w, prev);
+                } else {
+                    (w.x, w.y) = (sx - w.inset.0, sy - w.inset.1);
                 }
                 self.pop_out(w, n);
                 n += 1.0;

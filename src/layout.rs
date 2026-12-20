@@ -102,6 +102,8 @@ impl Layout {
             }
             Err(e) => {
                 log!("ignoring unreadable layout.json: {e}");
+                // The next save would overwrite it: keep a copy beside it.
+                let _ = std::fs::copy(path, path.with_extension("json.bad"));
                 Layout::default()
             }
         }

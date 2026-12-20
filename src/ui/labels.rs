@@ -73,8 +73,12 @@ fn label(
     dim: bool,
 ) -> Option<AnyElement> {
     let b = win_bounds(snap, w, mon, scale);
-    let width = f32::from(b.size.width);
     let top = b.origin.y - px(LABEL_H + LABEL_GAP);
+    // Laid out against the part of the window that's on screen, so a window
+    // cut off at an edge keeps a whole label and its close button.
+    let left = b.origin.x.max(px(0.));
+    let right = (b.origin.x + b.size.width).min(screen.width);
+    let width = f32::from(right - left);
     let off_screen = b.origin.x > screen.width
         || b.origin.x + b.size.width < px(0.)
         || top > screen.height
@@ -109,7 +113,7 @@ fn label(
                 .child(SharedString::from(w.title.clone())),
         );
     }
-    let mut row = div().absolute().left(b.origin.x).top(top).w(b.size.width).h(px(LABEL_H)).flex().gap(px(4.)).child(pill);
+    let mut row = div().absolute().left(left).top(top).w(right - left).h(px(LABEL_H)).flex().gap(px(4.)).child(pill);
     if width >= TEXT_MIN_W {
         row = row.child(div().flex_1()).child(close_button(w.id, engine));
     }
@@ -313,8 +317,8 @@ pub fn away(snap: &Snapshot, engine: &EngineHandle, mon: Monitor, scale: f32) ->
                 .rounded(px((8.0 * snap.zoom) as f32 / scale).max(px(3.)))
                 .border_1()
                 .border_dashed()
-                .border_color(dim.opacity(0.7))
-                .bg(dim.opacity(0.06))
+                .border_color(dim.opacity(0.9))
+                .bg(dim.opacity(0.1))
                 .hover(|s| s.bg(text.opacity(0.12)).border_color(text.opacity(0.9)))
                 .cursor_pointer()
                 .flex()
@@ -339,7 +343,7 @@ pub fn away(snap: &Snapshot, engine: &EngineHandle, mon: Monitor, scale: f32) ->
                         .text_size(px(12.))
                         .text_color(dim)
                         .child(div().max_w_full().truncate().child(SharedString::from(name)))
-                        .child(div().text_size(px(11.)).opacity(0.7).child("Minimized · click to restore")),
+                        .child(div().text_size(px(11.)).opacity(0.85).child("Click to restore")),
                 );
             if roomy {
                 spot = spot.child(

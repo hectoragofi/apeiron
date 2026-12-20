@@ -77,6 +77,10 @@ impl Touchpads {
 
         let hid = unsafe { &raw.data.hid };
         let size = hid.dwSizeHid as usize;
+        // A malformed report would make `chunks_exact` panic in the input path.
+        if size == 0 || hid.dwCount == 0 {
+            return None;
+        }
         let data = unsafe { std::slice::from_raw_parts(hid.bRawData.as_ptr(), size * hid.dwCount as usize) };
         let mut frame = None;
         for report in data.chunks_exact(size) {

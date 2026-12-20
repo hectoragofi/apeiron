@@ -231,6 +231,7 @@ unsafe extern "system" fn on_win_event(
             c.window_appeared(hwnd);
             c.windows_changed();
         }
+        EVENT_SYSTEM_MINIMIZESTART => c.window_minimized(hwnd),
         EVENT_SYSTEM_MOVESIZESTART => c.movesize_start(hwnd),
         EVENT_SYSTEM_MOVESIZEEND => {
             c.movesize_end(hwnd);

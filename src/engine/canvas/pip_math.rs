@@ -73,6 +73,9 @@ pub(super) fn stack((l, t, r, b): Area, margin: f64, gap: f64, corner: Corner, s
             (along, column_w) = (0.0, 0.0);
         }
         let x = if corner.left() { l + margin + inward } else { r - margin - inward - w };
+        // Too many columns for the area: keep the tile on screen (it then
+        // overlaps its neighbour) rather than running off the far edge.
+        let x = x.min(r - margin - w).max(l + margin);
         let y = if corner.top() { t + margin + along } else { b - margin - along - h };
         out.push((x, y));
         along += h + gap;
@@ -121,7 +124,9 @@ pub(super) fn untuck(area: Area, side: Side, (_, y, _, h): Rect) -> Corner {
 /// (at `aspect`, width over height) to stay under `max_h`.
 pub(super) fn fit_width(want: f64, aspect: f64, min_w: f64, max_w: f64, max_h: f64) -> f64 {
     let aspect = aspect.max(0.05);
-    want.min(max_w).min(max_h * aspect).max(min_w.min(max_w))
+    // The height cap comes last: a very tall, narrow window gets a tile
+    // narrower than `min_w` rather than one taller than the work area.
+    want.min(max_w).max(min_w.min(max_w)).min(max_h * aspect)
 }
 
 /// A damped spring along one axis: a little overshoot, settling in about
@@ -255,6 +260,27 @@ mod tests {
         assert_eq!(fit_width(900.0, 16.0 / 9.0, 200.0, 640.0, 500.0), 640.0);
         // A tall window is kept short enough.
         assert_eq!(fit_width(320.0, 0.5, 120.0, 640.0, 400.0), 200.0);
+    }
+
+    #[test]
+    fn a_very_tall_window_never_gets_a_tile_taller_than_the_area() {
+        // 180x1040 on a 1040px area: the 180px floor must not win.
+        let w = fit_width(320.0, 180.0 / 1040.0, 180.0, 640.0, 1008.0);
+        assert!(w / (180.0 / 1040.0) <= 1008.0 + 1e-9, "tile {w} wide is too tall");
+        let w = fit_width(320.0, 0.05, 180.0, 640.0, 1008.0);
+        assert!(w / 0.05 <= 1008.0 + 1e-9);
+    }
+
+    #[test]
+    fn a_stack_never_runs_off_the_far_edge() {
+        // Five 640x180 tiles in a 1040px-tall area: two a column, so the
+        // third column would start past 1920 without the clamp.
+        let sizes = [(640.0, 360.0); 5];
+        for c in [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight] {
+            for (x, _) in stack(AREA, 16.0, 12.0, c, &sizes) {
+                assert!(x >= 16.0 && x + 640.0 <= 1920.0 - 16.0, "{c:?}: x={x}");
+            }
+        }
     }
 
     #[test]

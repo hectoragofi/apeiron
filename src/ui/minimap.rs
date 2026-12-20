@@ -127,7 +127,8 @@ fn viewport_rects(snap: &Snapshot) -> Vec<Rect> {
 
 /// Whether there's anything to map.
 fn has_content(snap: &Snapshot) -> bool {
-    (!snap.windows.is_empty() || !snap.away.is_empty() || !snap.pips.is_empty()) && snap.zoom > 0.0
+    (!snap.windows.is_empty() || !snap.away.is_empty() || !snap.pips.is_empty() || crate::desk::view().region.is_some())
+        && snap.zoom > 0.0
 }
 
 /// The map as part of a fullscreen view, in the screen's corner.
@@ -172,11 +173,16 @@ fn panel(snap: &Snapshot, engine: &EngineHandle) -> Option<Div> {
         })
         .collect();
     let views = viewport_rects(snap);
+    // The desktop's box, when it's on the canvas.
+    let desk = crate::desk::view().region.map(|[x, y, w, h]| (x, y, w, h));
     let engine = engine.clone();
     // The hovered window's name inside the panel (outside it, window
     // thumbnails would cover it), at the edge away from that window.
-    let fitted =
-        Map::fit(wins.iter().chain(&away).chain(&pips).map(|v| v.rect).chain(views.iter().copied()), WIDTH as f64, HEIGHT as f64);
+    let fitted = Map::fit(
+        wins.iter().chain(&away).chain(&pips).map(|v| v.rect).chain(views.iter().copied()).chain(desk),
+        WIDTH as f64,
+        HEIGHT as f64,
+    );
     let tip = in_map
         .and_then(|id| snap.windows.iter().chain(&snap.away).chain(snap.pips.iter().map(|p| &p.info)).find(|w| w.id == id))
         .filter(|w| !w.title.is_empty() || !w.exe.is_empty())
@@ -206,7 +212,7 @@ fn panel(snap: &Snapshot, engine: &EngineHandle) -> Option<Div> {
         .border_1()
         .border_color(theme::color_a(theme::BORDER))
         .child(
-            canvas(|_, _, _| (), move |bounds, _, window, _| paint(bounds, window, &wins, &away, &pips, &views, engine))
+            canvas(|_, _, _| (), move |bounds, _, window, _| paint(bounds, window, &wins, &away, &pips, &views, desk, engine))
                 .size_full(),
         )
         .children(tip);
@@ -396,6 +402,7 @@ fn paint_icon(window: &mut Window, b: Bounds<Pixels>, id: isize, dim: bool) {
     let _ = window.paint_image(Bounds::new(at, size(s, s)), Corners::default(), image, 0, dim);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint(
     bounds: Bounds<Pixels>,
     window: &mut Window,
@@ -403,14 +410,21 @@ fn paint(
     away: &[MapWin],
     pips: &[MapWin],
     views: &[Rect],
+    desk: Option<Rect>,
     engine: EngineHandle,
 ) {
     let (w, h) = (f32::from(bounds.size.width) as f64, f32::from(bounds.size.height) as f64);
-    let fitted = Map::fit(wins.iter().chain(away).chain(pips).map(|v| v.rect).chain(views.iter().copied()), w, h);
+    let fitted = Map::fit(wins.iter().chain(away).chain(pips).map(|v| v.rect).chain(views.iter().copied()).chain(desk), w, h);
     let Some(map) = DRAG.get().or(fitted) else { return };
 
     let text = theme::color(theme::TEXT);
     let accent = theme::color(theme::ACCENT);
+    // The desktop under everything: a faint box, like the outline on the
+    // canvas. (A click on it flies there, as on any empty spot.)
+    if let Some(d) = desk {
+        let b = map.bounds(bounds.origin, d, 2.0);
+        window.paint_quad(quad(b, px(2.0), text.opacity(0.05), px(1.0), text.opacity(0.28), BorderStyle::Solid));
+    }
     for a in away {
         let b = map.bounds(bounds.origin, a.rect, 3.0);
         let (fill, edge) = if a.lit { (0.12, 0.8) } else { (0.04, 0.45) };

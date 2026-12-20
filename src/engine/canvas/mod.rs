@@ -161,6 +161,21 @@ pub const TIMER_PEEK: usize = 11;
 const SWITCH_DELAY_MS: u32 = 140;
 /// Minimized and hidden windows remembered at most.
 const MAX_AWAY: usize = 64;
+/// Whether opening the overview (by hotkey or four-finger gesture) spreads
+/// out windows that sit on top of each other: once per window, and never the
+/// one in use. Off: windows stay wherever they were.
+const SPREAD_ON_OVERVIEW: bool = true;
+/// Whether opening the overview first brings every minimized window back, so
+/// it shows them all as live thumbnails (a minimized window has none).
+const REVIVE_MINIMIZED: bool = true;
+/// Whether minimizing a window (its button, the taskbar, Win+D) sends it to
+/// the back instead, so nothing ends up minimized and every window stays a
+/// live thumbnail in the overview. Off: Windows minimizes as usual.
+const KEEP_AWAKE: bool = true;
+/// Whether minimized and hidden windows are drawn as dashed placeholders
+/// (and minimap outlines) at their old spot. Off: no ghost panels; they
+/// simply come back when restored.
+const SHOW_AWAY: bool = false;
 /// An app started from the search has this long to show its window, which
 /// is then flown to (a splash screen meanwhile doesn't end the overview).
 const LAUNCH_GRACE: Duration = Duration::from_secs(15);
@@ -296,6 +311,18 @@ pub struct Canvas {
     appeared: Vec<(isize, Instant)>,
     /// Windows the last idle refresh found new (not back from minimized).
     arrived: Vec<isize>,
+    /// Minimized windows the overview just asked to come back: they take a
+    /// free spot and don't fly the camera to them when they appear.
+    revived: Vec<isize>,
+    /// Until when a window coming back from the taskbar re-frames the
+    /// overview (a slow app may take a moment to appear).
+    revive_until: Option<Instant>,
+    /// When the ids in `revived` stop counting (a restore that never showed
+    /// up must not affect a later one).
+    revive_expires: Option<Instant>,
+    /// Windows the overview has already looked at once for overlaps: what
+    /// the user moves or stacks after that is theirs.
+    filed: Vec<isize>,
     /// The first window event the pending refresh hasn't serviced yet.
     refresh_since: Option<Instant>,
     /// The open right-click menu: what each item does, and what's shown.
@@ -462,6 +489,10 @@ impl Canvas {
             launched: None,
             appeared: Vec::new(),
             arrived: Vec::new(),
+            revived: Vec::new(),
+            revive_until: None,
+            revive_expires: None,
+            filed: Vec::new(),
             refresh_since: None,
             menu: None,
             menu_id: 0,
@@ -982,7 +1013,8 @@ impl Canvas {
         let on_screen = |(x0, y0, x1, y1): snap::Guide| {
             ((x0 - cam_x) * zoom, (y0 - cam_y) * zoom, (x1 - cam_x) * zoom, (y1 - cam_y) * zoom)
         };
-        let guides = self.drag.as_ref().map_or(Vec::new(), |d| d.guides.iter().copied().map(on_screen).collect());
+        let live: Vec<snap::Guide> = self.drag.as_ref().map_or_else(|| self.desk_guides(), |d| d.guides.clone());
+        let guides: Vec<_> = live.into_iter().map(on_screen).collect();
         let windows = self.shared_infos();
         let flags = self.ipc_flags();
         if self.ipc_flags.0 && !flags.0 {
@@ -1002,7 +1034,7 @@ impl Canvas {
             overlay_visible: self.shown,
             windows,
             minimized: if self.search.is_some() { self.minimized.clone() } else { Vec::new() },
-            away: self.away_infos.clone(),
+            away: if SHOW_AWAY { self.away_infos.clone() } else { Vec::new() },
             sticks: self.sticks.clone(),
             tabs,
             tab_drag: self.tab_drag_snap(),
@@ -1017,7 +1049,7 @@ impl Canvas {
             selected: self.selected.clone(),
             marquee: self.drag.as_ref().and_then(|d| d.marquee.as_ref()).map(Marquee::rect),
             menu: self.menu.as_ref().map(|(_, m)| m.clone()),
-            resize_edge: self.drag.as_ref().map_or(self.hover_edge, |d| d.resize),
+            resize_edge: self.drag.as_ref().map_or_else(|| self.desk_sizing_edges().unwrap_or(self.hover_edge), |d| d.resize),
             resize_preview: self.resize_preview(),
             guides,
             generation: 0,

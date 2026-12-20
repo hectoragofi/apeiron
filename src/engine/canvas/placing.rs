@@ -100,6 +100,27 @@ impl Canvas {
         unsafe {
             let _ = SetWindowPos(h, None, x, y, w, hgt, flags);
         }
+        // An app with a minimum size can refuse the target: slide it back so
+        // it doesn't hang off the work area. (Hung apps' moves are async, so
+        // there's nothing to read yet.)
+        if !wins::is_hung(h) {
+            if let Some(r2) = wins::window_rect(h) {
+                let inset2 = wins::frame_inset(h, &r2);
+                let vis2 = (
+                    r2.left as f64 + inset2.0,
+                    r2.top as f64 + inset2.1,
+                    (r2.right - r2.left) as f64 - inset2.0 - inset2.2,
+                    (r2.bottom - r2.top) as f64 - inset2.1 - inset2.3,
+                );
+                let fit = placement::shift_into(work, vis2);
+                if (fit.0 - vis2.0).abs() >= 1.0 || (fit.1 - vis2.1).abs() >= 1.0 {
+                    let (fx, fy, _, _) = placement::window_rect(fit, inset2);
+                    unsafe {
+                        let _ = SetWindowPos(h, None, fx, fy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
+            }
+        }
         // Not maximized any more; the canvas picks up the new spot from the
         // move (see `follow_moves`).
         if let Some(i) = self.index(id) {

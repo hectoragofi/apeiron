@@ -56,6 +56,7 @@ impl Canvas {
         self.fix_maximized_tabs();
         self.hovered = None;
         self.drag = None;
+        self.desk_drop_grab();
         self.selected.clear();
         self.hover_edge = 0;
         self.peek = None;

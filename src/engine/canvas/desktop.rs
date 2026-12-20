@@ -14,12 +14,16 @@ use crate::ui::labels;
 
 use super::{
     screen_size, Canvas, Win, ADOPT_DELAY_MS, ADOPT_MAX_MS, APPEARED_FOR, FOCUS_QUIET, HIDE_DELAY_MS, LAUNCH_GRACE,
-    MAX_AWAY, MOVED_DELAY_MS,
+    KEEP_AWAKE, MAX_AWAY, MOVED_DELAY_MS, REVIVE_MINIMIZED, SPREAD_ON_OVERVIEW,
     REFRESH_DELAY_MS, REFRESH_MAX_MS, SAVE_DELAY_MS, SCREEN_DELAY_MS, TIMER_HIDE, TIMER_MOVED, TIMER_REFRESH,
     TIMER_SAVE, TIMER_SCREEN, TIMER_WHEEL,
 };
 use super::camera::WinMove;
 use super::gesture::Gesture;
+
+/// A window at least this much hidden under one in front of it counts as
+/// piled up and gets spread out when the overview opens.
+const BURIED: f64 = 0.9;
 
 /// How `sync` treats a window when finding it a spot.
 #[derive(Clone, Copy, PartialEq)]
@@ -51,6 +55,27 @@ impl Canvas {
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_REFRESH, delay, None);
         }
+    }
+
+    /// A window is being minimized. One we're managing is sent to the back
+    /// instead (see `KEEP_AWAKE`), so it stays live; anything else (a window
+    /// on another desktop, a hidden tab, something we don't track) is left to
+    /// Windows.
+    pub fn window_minimized(&mut self, h: HWND) {
+        if KEEP_AWAKE
+            && self.attached
+            && !self.quitting
+            && !self.paused
+            && !self.locked
+            && self.cfg().canvas
+            && self.search.is_none()
+            && self.wins.iter().any(|w| w.hwnd == h)
+            && unsafe { IsWindowVisible(h).as_bool() }
+            && !wins::is_hung(h)
+        {
+            wins::send_behind(h);
+        }
+        self.windows_changed();
     }
 
     /// A window was cloaked or uncloaked: usually a virtual desktop switch.
@@ -239,8 +264,14 @@ impl Canvas {
     /// A window came back from minimized or hidden, now at its old canvas
     /// spot. If that's out of sight and it's the one in use, go there.
     pub(super) fn welcome_back(&mut self) {
+        self.expire_revived();
         let fg = unsafe { GetForegroundWindow() }.0 as isize;
         let returned = std::mem::take(&mut self.returned);
+        // One the overview brought back came because it was asked to: no flying.
+        if self.revived.contains(&fg) {
+            self.revived.retain(|&r| r != fg);
+            return;
+        }
         if !returned.contains(&fg) {
             return;
         }
@@ -294,6 +325,7 @@ impl Canvas {
         if !self.attached || self.quitting {
             return;
         }
+        self.expire_revived();
         // A hidden tab (or its dialog) brought forward: show it in its
         // group's place.
         if self.hidden_tab_activated(h) {
@@ -323,7 +355,10 @@ impl Canvas {
             } else if self.overview && !self.hiding && !self.launched_lately() && wins::is_foreign_popup(h) {
                 // A dialog of a window on the canvas is the app's business.
                 let owner = wins::root_owner(h).0 as isize;
-                let ours = self.wins.iter().chain(&self.tabbed).any(|w| w.id() == owner || w.id() == id);
+                // (A window the overview just brought back shows its own dialog.)
+                let ours = self.revived.contains(&owner)
+                    || self.revived.contains(&id)
+                    || self.wins.iter().chain(&self.tabbed).any(|w| w.id() == owner || w.id() == id);
                 if !ours {
                     self.make_way(h);
                 }
@@ -510,8 +545,17 @@ impl Canvas {
         }
         let (spots, (w, h)) = arrange(room);
         // Centred where the windows were, on whole pixels.
-        let ox = ((x0 + x1 - w) / 2.0).round();
+        let mut ox = ((x0 + x1 - w) / 2.0).round();
         let oy = ((y0 + y1 - h) / 2.0).round();
+        // The desktop's box is no window's to land on: if the rows would
+        // cover it, they start to its right instead.
+        if self.desk_on() {
+            if let Some([dx, dy, dw, dh]) = self.layout.region(crate::desk::REGION) {
+                if ox < dx + dw && dx < ox + w && oy < dy + dh && dy < oy + h {
+                    ox = (dx + dw + gap).round();
+                }
+            }
+        }
         let moves: Vec<WinMove> = order
             .iter()
             .zip(&spots)
@@ -544,7 +588,7 @@ impl Canvas {
                 };
             }
         }
-        let (cx, cy, z) = self.frame((ox, oy, ox + w, oy + h));
+        let (cx, cy, z) = self.frame(self.with_desk((ox, oy, ox + w, oy + h)));
         self.animate_to(cx, cy, z, false, None);
         if let Some(a) = self.anim.as_mut() {
             a.moves = moves;
@@ -553,17 +597,128 @@ impl Canvas {
         log!("tidy: arranged {} windows", spots.len());
     }
 
+    /// Forgets the windows the overview asked back once that's long ago.
+    fn expire_revived(&mut self) {
+        if self.revive_expires.is_none_or(|t| Instant::now() >= t) {
+            self.revived.clear();
+        }
+    }
+
+    /// Opening the overview: bring every minimized window back, so each
+    /// shows as a live thumbnail. They're picked up by `adopt` as they
+    /// appear.
+    pub(super) fn revive_minimized(&mut self) {
+        self.revived.clear();
+        // A search lists the minimized windows itself, to pick one.
+        if !REVIVE_MINIMIZED || !self.cfg().canvas || self.search.is_some() {
+            return;
+        }
+        for h in wins::minimized_windows() {
+            if wins::is_hung(h) {
+                continue;
+            }
+            self.revived.push(h.0 as isize);
+            wins::restore(h);
+        }
+        if !self.revived.is_empty() {
+            self.revive_until = Some(Instant::now() + Duration::from_millis(1500));
+            self.revive_expires = Some(Instant::now() + Duration::from_millis(6000));
+            log!("overview: bringing back {} minimized windows", self.revived.len());
+        }
+    }
+
+    /// Whether window `i` sits on another window or on the desktop's box. A
+    /// few pixels of shared frame don't count.
+    fn spot_taken(&self, i: usize) -> bool {
+        const SLACK: f64 = 6.0;
+        let (wx, wy, ww, wh) = self.wins[i].vis();
+        let hit = |(x, y, rw, rh): (f64, f64, f64, f64)| {
+            wx + SLACK < x + rw && x + SLACK < wx + ww && wy + SLACK < y + rh && y + SLACK < wy + wh
+        };
+        let on_window = self.wins.iter().enumerate().any(|(j, o)| j != i && hit(o.vis()));
+        let on_desk = self.desk_on()
+            && self.layout.region(crate::desk::REGION).is_some_and(|[x, y, rw, rh]| hit((x, y, rw, rh)));
+        on_window || on_desk
+    }
+
+    /// How much of window `i` is hidden under one window in front of it
+    /// (0 to 1).
+    fn buried(&self, i: usize) -> f64 {
+        let (x, y, w, h) = self.wins[i].vis();
+        self.wins[..i]
+            .iter()
+            .map(|o| {
+                let (ox, oy, ow, oh) = o.vis();
+                let ix = ((x + w).min(ox + ow) - x.max(ox)).max(0.0);
+                let iy = ((y + h).min(oy + oh) - y.max(oy)).max(0.0);
+                ix * iy / (w * h).max(1.0)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Opening the overview on purpose: windows mostly hidden under another
+    /// (new ones, or a pile of maximized ones) each get a free spot, so every
+    /// one shows. Cascaded and small-over-big windows are left alone. Looked at once per window; the one in use, stuck groups
+    /// and anything the user arranges afterwards are left alone. Returns
+    /// the glides, for the camera's animation to carry out.
+    pub(super) fn spread_overlaps(&mut self) -> Vec<WinMove> {
+        let mut moves = Vec::new();
+        if SPREAD_ON_OVERVIEW {
+            // From the back, so the window in front is the one that stays.
+            for i in (0..self.wins.len()).rev() {
+                let id = self.wins[i].id();
+                if self.filed.contains(&id)
+                    || self.focused == Some(id)
+                    || self.stuck_with(id).len() > 1
+                    || self.buried(i) < BURIED
+                {
+                    continue;
+                }
+                let from = (self.wins[i].x, self.wins[i].y);
+                let to = self.slot_for(i);
+                // Settles at once so the next one sees it taken; the
+                // glide starts from `from`.
+                (self.wins[i].x, self.wins[i].y) = to;
+                moves.push((id, from, to));
+            }
+        }
+        // The one in use that is itself buried isn't looked at yet: it may
+        // be the window that stays when another comes to the front.
+        self.filed = (0..self.wins.len())
+            .filter(|&i| self.focused != Some(self.wins[i].id()) || self.buried(i) < BURIED)
+            .map(|i| self.wins[i].id())
+            .collect();
+        moves
+    }
+
+    /// `b` grown to take in the desktop's box, when it is on the canvas.
+    pub(super) fn with_desk(&self, b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        if !self.desk_on() {
+            return b;
+        }
+        match self.layout.region(crate::desk::REGION) {
+            Some([x, y, w, h]) => (b.0.min(x), b.1.min(y), b.2.max(x + w), b.3.max(y + h)),
+            None => b,
+        }
+    }
+
     /// The next free spot in the layout for window `i`, tidy-style: the end
     /// of the row nearest the view, or a new row, clear of every window and
     /// minimized window's spot, with room for labels as tidying leaves.
     fn slot_for(&self, i: usize) -> (f64, f64) {
         let me = self.wins[i].id();
-        let rects: Vec<(f64, f64, f64, f64)> =
+        let mut rects: Vec<(f64, f64, f64, f64)> =
             self.wins.iter().filter(|w| w.id() != me).chain(&self.away).map(|w| (w.x, w.y, w.w, w.h)).collect();
+        // The desktop's files lie on the canvas too: a new window keeps off them.
+        if self.desk_on() {
+            if let Some([x, y, w, h]) = self.layout.region(crate::desk::REGION) {
+                rects.push((x, y, w, h));
+            }
+        }
         let cfg = self.cfg();
         // Labels are drawn at a fixed screen size: room for one at the zoom
         // that frames the whole layout.
-        let room = match self.bounds() {
+        let room = match self.bounds().map(|b| self.with_desk(b)) {
             Some(b) if cfg.show_labels => ((labels::LABEL_ROOM as f64 + 6.0) * self.max_scale() / self.frame(b).2).ceil(),
             _ => 0.0,
         };
@@ -624,8 +779,29 @@ impl Canvas {
         let place_new = self.cfg().place_new;
         let mut opened: Vec<isize> = Vec::new();
         let mut fresh = false;
-        for h in wins::app_windows(false) {
-            if self.wins.iter().chain(&self.tabbed).any(|w| w.hwnd == h) || self.is_pipped(h.0 as isize) {
+        let mut revived_now = false;
+        self.expire_revived();
+        // Windows still gliding (the overview just spread them) count as
+        // where they are going, so a window coming back takes a slot clear
+        // of them.
+        if !self.revived.is_empty() {
+            if let Some(a) = self.anim.as_mut() {
+                for (id, _, to) in std::mem::take(&mut a.moves) {
+                    if let Some(w) = self.wins.iter_mut().find(|w| w.id() == id) {
+                        (w.x, w.y) = to;
+                    }
+                }
+            }
+        }
+        for h in wins::app_windows(true) {
+            let id = h.0 as isize;
+            let revived = self.revived.contains(&id);
+            // Maximized windows are left to `sync`, except the ones the
+            // overview just brought back from the taskbar.
+            if (!revived && unsafe { IsZoomed(h).as_bool() })
+                || self.wins.iter().chain(&self.tabbed).any(|w| w.hwnd == h)
+                || self.is_pipped(id)
+            {
                 continue;
             }
             let Some(r) = wins::window_rect(h) else { continue };
@@ -640,6 +816,8 @@ impl Canvas {
                     (self.cam_x + (mx + (mw - w) / 2.0) / self.zoom, self.cam_y + (my + (mh - hgt) / 2.0) / self.zoom)
                 }
             };
+            let zoomed = revived && unsafe { IsZoomed(h).as_bool() };
+            let normal = if zoomed { wins::normal_size(h) } else { None };
             let win = Win {
                 hwnd: h,
                 title: wins::title(h),
@@ -653,17 +831,28 @@ impl Canvas {
                 thumbs: Vec::new(),
                 inset: wins::frame_inset(h, &r),
                 asked: None,
-                maximized: back.as_ref().is_some_and(|o| o.maximized && (o.w, o.h) == (w, hgt)),
-                normal: back.as_ref().and_then(|o| o.normal),
+                maximized: zoomed || back.as_ref().is_some_and(|o| o.maximized && (o.w, o.h) == (w, hgt)),
+                normal: normal.or(back.as_ref().and_then(|o| o.normal)),
             };
             self.wins.insert(0, win);
-            if back.is_none() && place_new {
-                (self.wins[0].x, self.wins[0].y) = self.slot_for(0);
-                fresh = true;
+            if revived {
+                // Back from the taskbar: its old spot if that's clear, else
+                // the next free one. The camera stays where it is.
+                if self.spot_taken(0) {
+                    (self.wins[0].x, self.wins[0].y) = self.slot_for(0);
+                }
+                self.revived.retain(|&r| r != id);
+                self.filed.push(id);
+                revived_now = true;
+            } else {
+                if back.is_none() && place_new {
+                    (self.wins[0].x, self.wins[0].y) = self.slot_for(0);
+                    fresh = true;
+                }
+                opened.push(id);
             }
             self.register(0);
             changed = true;
-            opened.push(h.0 as isize);
         }
         if !changed {
             return;
@@ -674,6 +863,25 @@ impl Canvas {
         self.prune_tabs();
         self.selected.retain(|id| self.wins.iter().any(|w| w.id() == *id));
         self.update_view();
+        // Windows brought back from the taskbar join the overview: frame
+        // everything again so they're all in view.
+        // Only soon after the overview opened, and never over a zoom-in that
+        // is landing.
+        let landing = self.anim.as_ref().is_some_and(|a| a.commit);
+        let soon = self.revive_until.is_some_and(|t| Instant::now() < t);
+        if revived_now
+            && soon
+            && !landing
+            && self.overview
+            && self.drag.is_none()
+            && !self.gesture.engaged
+            && self.search.is_none()
+        {
+            if let Some(b) = self.bounds().map(|b| self.with_desk(b)) {
+                let (cx, cy, z) = self.frame(b);
+                self.animate_to(cx, cy, z, false, None);
+            }
+        }
         // The window a tab bar's + was waiting for joins its tabs.
         if self.join_opened(&opened) {
             return;

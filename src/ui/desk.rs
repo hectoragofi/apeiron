@@ -142,12 +142,20 @@ fn outline(region: [f64; 4], to: impl Fn(f64, f64) -> (f64, f64), k: f64, s: f64
         .border_1()
         .border_color(theme::color_a(OUTLINE))
         .child(
+            // The title bar: grab it to move the whole desktop.
             div()
                 .absolute()
                 .left(px(0.))
-                .top(px(-caption * 1.8))
+                .top(px(-(desk::BAR_H as f32)))
+                .w(px((w * k) as f32))
+                .h(px(desk::BAR_H as f32))
+                .flex()
+                .items_center()
+                .px(px(8.))
+                .rounded(px(6.))
+                .bg(theme::color_a(theme::LABEL_BG))
                 .text_size(px(caption))
-                .text_color(theme::color(theme::TEXT_DIM))
+                .text_color(theme::color(theme::TEXT))
                 .child("Desktop"),
         )
         .into_any_element()

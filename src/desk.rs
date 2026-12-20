@@ -24,6 +24,9 @@ use crate::settings::data_dir;
 
 /// The name of the canvas region the desktop lives in.
 pub const REGION: &str = "desktop";
+/// Height (logical px) of the desktop box's title bar on the overview: the
+/// handle that drags the whole desktop around the canvas.
+pub const BAR_H: f64 = 22.0;
 /// One grid cell, in logical pixels at zoom 1 (like Explorer's spacing at
 /// its medium icon size).
 pub const CELL_W: f64 = 84.0;

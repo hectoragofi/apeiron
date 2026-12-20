@@ -7,6 +7,7 @@
 //! on the desktop does to Explorer: F2, Delete, Enter and the rest then
 //! arrive as plain key messages.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -15,9 +16,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::desk::{self, Cell, Grid, ItemView, Op, Outcome, View};
-use crate::engine::{keys, wins};
+use crate::engine::{keys, snap, wins};
+use crate::shared::{EDGE_B, EDGE_L, EDGE_R, EDGE_T};
 
-use super::{cursor, Canvas};
+use super::{cursor, Canvas, CORNER, GRIP, SNAP_REACH};
 
 /// Timer: a slow second click on a selected file's name renames it.
 pub const TIMER_DESK_RENAME: usize = 61;
@@ -44,6 +46,30 @@ struct Press {
     drag: (f64, f64),
 }
 
+/// The desktop box being dragged by its title bar.
+struct Grab {
+    /// Where the pointer pressed, on screen.
+    from: (f64, f64),
+    /// Where the pointer took hold, in canvas pixels from the box's corner.
+    off: (f64, f64),
+    /// The box before the drag.
+    start: [f64; 4],
+    /// Whether it has been moved at all (else it was a click).
+    moved: bool,
+    /// The snap guides to draw while it is lined up with a window.
+    guides: Vec<snap::Guide>,
+}
+
+/// The desktop box being resized by an edge or corner.
+struct Sizing {
+    /// `EDGE_*` bits.
+    edges: u8,
+    from: (f64, f64),
+    /// The box before the drag.
+    start: [f64; 4],
+    moved: bool,
+}
+
 /// Where Show Desktop flew from.
 struct Back {
     cam: (f64, f64, f64),
@@ -61,6 +87,8 @@ pub(super) struct DeskState {
     items: Vec<Item>,
     store: Option<desk::Store>,
     press: Option<Press>,
+    grab: Option<Grab>,
+    sizing: Option<Sizing>,
     /// The last press on a file: when, where, which (for double clicks).
     clicked: Option<(Instant, (f64, f64), String)>,
     /// A slow second click is waiting out the double-click time.
@@ -73,7 +101,7 @@ pub(super) struct DeskState {
 }
 
 impl Canvas {
-    fn desk_on(&self) -> bool {
+    pub(super) fn desk_on(&self) -> bool {
         let cfg = self.cfg();
         cfg.desktop_on_canvas && cfg.canvas && !self.paused && !self.quitting
     }
@@ -81,12 +109,46 @@ impl Canvas {
     /// The desktop's spot on the canvas: wherever it was put, or where the
     /// screen was when it was first needed (recorded, so it stays put).
     pub(super) fn desk_region(&mut self) -> [f64; 4] {
+        static CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if let Some(r) = self.layout.region(desk::REGION) {
+            // Once per run, with windows to judge by: a spot saved over
+            // windows (the screen's own place on the canvas, before the
+            // files were kept clear of them) moves clear of them.
+            if !self.wins.is_empty() && !CHECKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                if let Some(clear) = self.desk_clear_of_windows(r) {
+                    self.layout.set_region(desk::REGION, clear);
+                    self.layout.save();
+                    return clear;
+                }
+            }
             return r;
         }
+        // Windows already sit where the screen was, so the files would be
+        // drawn over them: put the desktop clear of everything instead.
         let r = [0.0, 0.0, self.sw, self.sh];
+        let r = self.desk_clear_of_windows(r).unwrap_or(r);
         self.layout.set_region(desk::REGION, r);
         r
+    }
+
+    /// Where the desktop region `r` should go to be clear of the windows,
+    /// or `None` if it already is.
+    fn desk_clear_of_windows(&self, r: [f64; 4]) -> Option<[f64; 4]> {
+        let overlaps = |a: [f64; 4], b: [f64; 4]| a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+        let live: Vec<[f64; 4]> = self.wins.iter().chain(&self.tabbed).map(|w| [w.x, w.y, w.w, w.h]).collect();
+        // Judged by what is drawn: a box snapped flush to a window's visible
+        // edge doesn't overlap it, whatever its invisible resize border does.
+        let seen = self.wins.iter().chain(&self.tabbed).map(|w| {
+            let (x, y, vw, vh) = w.vis();
+            [x + 1.0, y + 1.0, vw - 2.0, vh - 2.0]
+        });
+        if !seen.into_iter().any(|t| overlaps(r, t)) {
+            return None;
+        }
+        let mut taken = live;
+        taken.extend(self.away.iter().map(|w| [w.x, w.y, w.w, w.h]));
+        taken.extend(self.layout.regions().into_iter().filter(|g| *g != r));
+        Some(super::ipc::free_spot(&taken, [self.cam_x, self.cam_y, self.sw, self.sh], r[2], r[3]))
     }
 
     fn desk_grid(&mut self) -> Grid {
@@ -205,6 +267,15 @@ impl Canvas {
     /// maybe the start of a drag or a double click that opens it).
     pub(super) fn desk_press(&mut self, p: (f64, f64), additive: bool) -> bool {
         self.desk_end_rename(true);
+        let edges = self.desk_edge_at(p);
+        if edges != 0 {
+            let start = self.desk_region();
+            self.desk.sizing = Some(Sizing { edges, from: p, start, moved: false });
+            return true;
+        }
+        if self.desk_grab_start(p) {
+            return true;
+        }
         let Some(i) = self.desk_hit(p) else { return false };
         self.stop_timer(TIMER_DESK_RENAME);
         self.desk.rename_armed = None;
@@ -238,9 +309,194 @@ impl Canvas {
         true
     }
 
+    /// The lines to draw while the desktop box is dragged into line with a
+    /// window.
+    pub(super) fn desk_guides(&self) -> Vec<snap::Guide> {
+        self.desk.grab.as_ref().map_or(Vec::new(), |g| g.guides.clone())
+    }
+
+    /// The desktop box as a rectangle, when it is on the canvas.
+    pub(super) fn desk_rect(&self) -> Option<snap::Rect> {
+        if !self.desk_on() {
+            return None;
+        }
+        self.layout.region(desk::REGION).map(|[x, y, w, h]| (x, y, w, h))
+    }
+
+    /// Whether screen point `p` is on the desktop box's body in the overview
+    /// (and no window is over it there).
+    pub(super) fn desk_body_at(&self, p: (f64, f64)) -> bool {
+        if !self.shown || self.zoom >= 0.95 || self.hit(p).is_some() {
+            return false;
+        }
+        let Some(r) = self.desk_rect() else { return false };
+        let (wx, wy) = (self.cam_x + p.0 / self.zoom, self.cam_y + p.1 / self.zoom);
+        snap::contains(r, (wx, wy))
+    }
+
+    /// Flies to the desktop at 1:1, remembering where from so Show Desktop
+    /// can go back (a click on a window's thumbnail goes to it likewise).
+    pub(super) fn desk_fly(&mut self) {
+        self.desk_clear_selection();
+        let r = self.desk_region();
+        let (cx, cy) = self.centre_on((r[0], r[1], r[2], r[3]));
+        self.desk.back = Some(Back {
+            cam: (self.cam_x, self.cam_y, self.zoom),
+            overview: self.overview,
+            origin: self.origin,
+            entered: self.entered,
+        });
+        self.animate_to(cx, cy, 1.0, true, None);
+    }
+
+    /// The overlay went away mid-drag (Esc, a desktop switch): the box goes
+    /// back to where it was.
+    pub(super) fn desk_drop_grab(&mut self) {
+        if let Some(g) = self.desk.grab.take() {
+            self.layout.set_region(desk::REGION, g.start);
+            self.desk_publish();
+        }
+        if let Some(z) = self.desk.sizing.take() {
+            self.layout.set_region(desk::REGION, z.start);
+            self.desk_relayout();
+            self.desk_publish();
+        }
+    }
+
+    /// The edges being dragged, for the pointer's shape.
+    pub(super) fn desk_sizing_edges(&self) -> Option<u8> {
+        self.desk.sizing.as_ref().map(|z| z.edges)
+    }
+
+    /// The desktop box's edge or corner under `p` (`EDGE_*` bits), as for a
+    /// window: a band either side of the frame. Nothing where a window is.
+    pub(super) fn desk_edge_at(&mut self, p: (f64, f64)) -> u8 {
+        if !self.desk_on() || !self.shown || self.zoom >= 0.95 || self.hit(p).is_some() {
+            return 0;
+        }
+        let r = self.desk_region();
+        let z = self.zoom;
+        let (l, t) = ((r[0] - self.cam_x) * z, (r[1] - self.cam_y) * z);
+        let (rr, b) = (l + r[2] * z, t + r[3] * z);
+        if p.0 < l - GRIP || p.0 > rr + GRIP || p.1 < t - GRIP || p.1 > b + GRIP || rr - l < 4.0 * GRIP || b - t < 4.0 * GRIP {
+            return 0;
+        }
+        let side = |v: f64, a: f64, b: f64| {
+            if (v - a).abs() <= GRIP {
+                1
+            } else if (v - b).abs() <= GRIP {
+                2
+            } else {
+                0
+            }
+        };
+        let (h_edge, v_edge) = (side(p.0, l, rr), side(p.1, t, b));
+        if h_edge == 0 && v_edge == 0 {
+            return 0;
+        }
+        // On a side, near enough a corner grabs the corner.
+        let horiz = if h_edge != 0 { h_edge } else if p.0 - l <= CORNER { 1 } else if rr - p.0 <= CORNER { 2 } else { 0 };
+        let vert = if v_edge != 0 { v_edge } else if p.1 - t <= CORNER { 1 } else if b - p.1 <= CORNER { 2 } else { 0 };
+        [0, EDGE_L, EDGE_R][horiz] | [0, EDGE_T, EDGE_B][vert]
+    }
+
+    /// Lays the files out on the box's grid again (after it was resized):
+    /// each keeps its cell if that's still on the grid.
+    fn desk_relayout(&mut self) {
+        let grid = self.desk_grid();
+        let keys: Vec<String> = self.desk.items.iter().map(|i| i.key.clone()).collect();
+        let saved: HashMap<String, Cell> = self.desk.items.iter().map(|i| (i.key.clone(), i.cell)).collect();
+        let cells = desk::arrange(&keys, &saved, &grid);
+        let store = self.desk.store.get_or_insert_with(desk::Store::load);
+        for (it, cell) in self.desk.items.iter_mut().zip(cells) {
+            it.cell = cell;
+            store.cells.insert(it.key.clone(), cell);
+        }
+        store.save();
+    }
+
+    /// A press on the desktop box's title bar (drawn above it on the
+    /// overview) starts dragging the whole box.
+    fn desk_grab_start(&mut self, p: (f64, f64)) -> bool {
+        if !self.desk_on() || !self.shown || self.zoom >= 0.95 {
+            return false;
+        }
+        let r = self.desk_region();
+        let (wx, wy) = (self.cam_x + p.0 / self.zoom, self.cam_y + p.1 / self.zoom);
+        let bar = desk::BAR_H * self.scale_at(p) / self.zoom;
+        if wx < r[0] || wx > r[0] + r[2] || wy < r[1] - bar || wy > r[1] {
+            return false;
+        }
+        self.desk.grab = Some(Grab { from: p, off: (wx - r[0], wy - r[1]), start: r, moved: false, guides: Vec::new() });
+        true
+    }
+
     /// The pointer moved with the button down: true while a press on a file
-    /// is being handled here.
+    /// (or the title bar) is being handled here.
     pub(super) fn desk_move(&mut self, p: (f64, f64)) -> bool {
+        if let Some((e, start, from, moved)) = self.desk.sizing.as_ref().map(|z| (z.edges, z.start, z.from, z.moved)) {
+            if !moved && (p.0 - from.0).abs() + (p.1 - from.1).abs() < DRAG_SLOP {
+                return true;
+            }
+            let z = self.zoom;
+            let (dx, dy) = ((p.0 - from.0) / z, (p.1 - from.1) / z);
+            // Never smaller than two cells each way (or the files won't fit).
+            let s = self.scale();
+            let min = ((2.0 * desk::CELL_W + 2.0 * desk::MARGIN) * s, (2.0 * desk::CELL_H + 2.0 * desk::MARGIN) * s);
+            let (mut x, mut y, mut w, mut h) = (start[0], start[1], start[2], start[3]);
+            if e & EDGE_L != 0 {
+                w = (start[2] - dx).max(min.0);
+                x = start[0] + start[2] - w;
+            } else if e & EDGE_R != 0 {
+                w = (start[2] + dx).max(min.0);
+            }
+            if e & EDGE_T != 0 {
+                h = (start[3] - dy).max(min.1);
+                y = start[1] + start[3] - h;
+            } else if e & EDGE_B != 0 {
+                h = (start[3] + dy).max(min.1);
+            }
+            let r = [x.round(), y.round(), w.round(), h.round()];
+            // Room for every file, or it doesn't get smaller.
+            let grid = desk::Grid::new(r, (desk::CELL_W * s, desk::CELL_H * s), desk::MARGIN * s);
+            if (grid.cols as usize) * (grid.rows as usize) >= self.desk.items.len() {
+                self.layout.set_region(desk::REGION, r);
+            }
+            if let Some(z) = self.desk.sizing.as_mut() {
+                z.moved = true;
+            }
+            self.desk_publish();
+            self.dirty = true;
+            self.queue_view();
+            return true;
+        }
+        if let Some((off, base, from, moved)) = self.desk.grab.as_ref().map(|g| (g.off, g.start, g.from, g.moved)) {
+            // A click's jitter isn't a drag.
+            if !moved && (p.0 - from.0).abs() + (p.1 - from.1).abs() < DRAG_SLOP {
+                return true;
+            }
+            let (wx, wy) = (self.cam_x + p.0 / self.zoom, self.cam_y + p.1 / self.zoom);
+            let mut r = (wx - off.0, wy - off.1, base[2], base[3]);
+            // Like a window: lines up with the others around it (not with
+            // Alt held).
+            let free = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+            let mut guides = Vec::new();
+            if self.cfg().window_snap && !free {
+                let others: Vec<snap::Rect> = self.wins.iter().map(|w| w.vis()).collect();
+                let ((nx, ny), g) = snap::align(r, &others, self.cfg().gap, SNAP_REACH / self.zoom);
+                (r.0, r.1, guides) = (r.0 + nx, r.1 + ny, g);
+            }
+            let r = [r.0.round(), r.1.round(), r.2, r.3];
+            self.layout.set_region(desk::REGION, r);
+            if let Some(g) = self.desk.grab.as_mut() {
+                g.moved = true;
+                g.guides = guides;
+            }
+            self.desk_publish();
+            self.dirty = true;
+            self.queue_view();
+            return true;
+        }
         let zoom = self.zoom;
         let Some(press) = self.desk.press.as_mut() else { return false };
         press.moved = (p.0 - press.from.0).abs() + (p.1 - press.from.1).abs();
@@ -276,6 +532,36 @@ impl Canvas {
 
     /// The button came up: true if it ends a press on a file.
     pub(super) fn desk_up(&mut self) -> bool {
+        if let Some(z) = self.desk.sizing.take() {
+            // Grown over windows: nothing pushes them, so it goes back.
+            let r = self.desk_region();
+            if z.moved && self.desk_clear_of_windows(r).is_some() {
+                self.layout.set_region(desk::REGION, z.start);
+            }
+            self.desk_relayout();
+            self.layout.save();
+            self.desk_publish();
+            self.dirty = true;
+            self.queue_view();
+            return true;
+        }
+        if let Some(g) = self.desk.grab.take() {
+            // Dropped on windows: nothing pushes the box, so it goes back.
+            let r = self.desk_region();
+            if self.desk_clear_of_windows(r).is_some() {
+                self.layout.set_region(desk::REGION, g.start);
+            }
+            self.layout.save();
+            self.desk_publish();
+            self.dirty = true;
+            self.queue_view();
+            // Just a click on the bar: go to the desktop, as a click on a
+            // window goes to it.
+            if !g.moved {
+                self.desk_fly();
+            }
+            return true;
+        }
         let Some(press) = self.desk.press.take() else { return false };
         if press.moved >= DRAG_SLOP {
             let grid = self.desk_grid();

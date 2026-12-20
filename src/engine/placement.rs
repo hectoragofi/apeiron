@@ -189,9 +189,30 @@ pub fn window_rect(vis: Rect, (l, t, r, b): (f64, f64, f64, f64)) -> (i32, i32, 
     (i(vis.0 - l), i(vis.1 - t), i(vis.2 + l + r), i(vis.3 + t + b))
 }
 
+/// `vis` moved the least needed to lie inside `work`, same size (a window
+/// that wouldn't shrink to its target, because of a minimum size, still
+/// mustn't hang off the edge). Bigger than `work`: its top-left stays in.
+pub fn shift_into(work: Rect, vis: Rect) -> Rect {
+    let x = vis.0.min(work.0 + work.2 - vis.2).max(work.0);
+    let y = vis.1.min(work.1 + work.3 - vis.3).max(work.1);
+    (x, y, vis.2, vis.3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_spilled_over_is_shifted_back_in() {
+        let work = (0.0, 0.0, 1920.0, 1040.0);
+        // Wanted the right half (960 wide) but its minimum is 1200: it
+        // starts at 960 and hangs off the edge.
+        assert_eq!(shift_into(work, (960.0, 0.0, 1200.0, 1040.0)), (720.0, 0.0, 1200.0, 1040.0));
+        // Already inside: untouched.
+        assert_eq!(shift_into(work, (100.0, 50.0, 800.0, 600.0)), (100.0, 50.0, 800.0, 600.0));
+        // Bigger than the area: top-left stays on screen.
+        assert_eq!(shift_into(work, (500.0, 500.0, 2500.0, 1500.0)), (0.0, 0.0, 2500.0, 1500.0));
+    }
 
     const WORK: Rect = (0.0, 0.0, 1920.0, 1032.0);
 
