@@ -19,7 +19,9 @@ const PAD_FILL: u32 = 0x24262d;
 const WINDOW_FILL: u32 = 0x363a45;
 
 impl SettingsView {
-    pub(super) fn manual(&mut self, s: &Settings) -> Vec<Div> {
+    /// `playing`: the gestures move; otherwise each holds one telling pose.
+    pub(super) fn manual(&mut self, s: &Settings, playing: bool) -> Vec<Div> {
+        let playing = playing && !crate::ui::motion::reduced();
         let mut out = Vec::new();
         for chapter in MANUAL {
             out.push(section(chapter.title));
@@ -30,7 +32,7 @@ impl SettingsView {
                 .entries
                 .iter()
                 .filter_map(|e| match e.show {
-                    Show::Gesture(g) => Some(gesture_card(g, e.title, e.body)),
+                    Show::Gesture(g) => Some(gesture_card(g, e.title, e.body, playing)),
                     _ => None,
                 })
                 .collect();
@@ -68,7 +70,7 @@ fn keys(k: Keys, s: &Settings) -> Div {
 }
 
 /// A gesture: the touchpad acting it out, its name and what it does.
-fn gesture_card(g: Gesture, title: &'static str, body: &'static str) -> Div {
+fn gesture_card(g: Gesture, title: &'static str, body: &'static str, playing: bool) -> Div {
     div()
         .w(px(PAD.0 + 26.))
         .flex()
@@ -79,43 +81,52 @@ fn gesture_card(g: Gesture, title: &'static str, body: &'static str) -> Div {
         .border_1()
         .border_color(theme::color_a(theme::BORDER))
         .bg(theme::color(CARD))
-        .child(touchpad(g))
+        .child(touchpad(g, playing))
         .child(div().mt(px(4.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(title))
         .child(dim(body).text_size(px(12.)).line_height(px(17.)))
 }
 
 /// The touchpad outline with the gesture's fingers (and window) moving on it.
-fn touchpad(g: Gesture) -> Div {
+/// Still, it's the pose halfway through.
+fn touchpad(g: Gesture, playing: bool) -> Div {
     let loop_for = || Animation::new(Duration::from_secs_f32(manual::period(g))).repeat();
     let key = g as usize * 10;
+    let pose_window = move |el: Div, t: f32| match manual::frame(g, t).window {
+        Some(r) => el
+            .left(px(r.x * PAD.0))
+            .top(px(r.y * PAD.1))
+            .w(px(r.w * PAD.0))
+            .h(px(r.h * PAD.1))
+            .opacity(r.alpha),
+        None => el.opacity(0.),
+    };
+    let pose_finger = move |el: Div, t: f32, i: usize| match manual::frame(g, t).dots[i] {
+        Some(d) => {
+            let r = FINGER * d.size / 2.;
+            el.left(px(d.x * PAD.0 - r)).top(px(d.y * PAD.1 - r)).size(px(2. * r)).opacity(d.alpha * 0.92)
+        }
+        None => el.size(px(0.)).opacity(0.),
+    };
     let window = div()
         .absolute()
         .rounded(px(4.))
         .bg(theme::color(WINDOW_FILL))
         .border_1()
-        .border_color(theme::color_a(0xffffff30))
-        .with_animation(("manual_window", key), loop_for(), move |el, t| match manual::frame(g, t).window {
-            Some(r) => el
-                .left(px(r.x * PAD.0))
-                .top(px(r.y * PAD.1))
-                .w(px(r.w * PAD.0))
-                .h(px(r.h * PAD.1))
-                .opacity(r.alpha),
-            None => el.opacity(0.),
-        });
+        .border_color(theme::color_a(0xffffff30));
+    let window = if playing {
+        window.with_animation(("manual_window", key), loop_for(), pose_window).into_any_element()
+    } else {
+        pose_window(window, 0.5).into_any_element()
+    };
     let fingers = (0..4).map(move |i| {
-        div()
-            .absolute()
-            .rounded_full()
-            .bg(theme::color(0xf2f4f8))
-            .shadow_sm()
-            .with_animation(("manual_finger", key + i), loop_for(), move |el, t| match manual::frame(g, t).dots[i] {
-                Some(d) => {
-                    let r = FINGER * d.size / 2.;
-                    el.left(px(d.x * PAD.0 - r)).top(px(d.y * PAD.1 - r)).size(px(2. * r)).opacity(d.alpha * 0.92)
-                }
-                None => el.size(px(0.)).opacity(0.),
-            })
+        let finger = div().absolute().rounded_full().bg(theme::color(0xf2f4f8)).shadow_sm();
+        if playing {
+            finger
+                .with_animation(("manual_finger", key + i), loop_for(), move |el, t| pose_finger(el, t, i))
+                .into_any_element()
+        } else {
+            pose_finger(finger, 0.5, i).into_any_element()
+        }
     });
     div()
         .relative()
