@@ -77,6 +77,7 @@ fn open_on(cx: &mut App, shared: &Shared, engine: &EngineHandle, page: Option<Pa
             recording: None,
             record_hint: false,
             layout_reset: false,
+            sure: None,
             thumbs: HashMap::new(),
             slots: Slots::load(),
         });
@@ -368,6 +369,8 @@ struct SettingsView {
     record_hint: bool,
     /// "Reset saved layout" was pressed while this window was open.
     layout_reset: bool,
+    /// The layout button (and its slot) clicked once, waiting for the second.
+    sure: Option<(&'static str, u8)>,
     /// Small previews of background pictures, made off the UI thread.
     thumbs: HashMap<PathBuf, Thumb>,
     /// The saved layout slots, as last read.
@@ -418,6 +421,7 @@ impl SettingsView {
         self.stop_recording(cx);
         self.page = page;
         self.picking = None;
+        self.sure = None;
         cx.notify();
     }
 
@@ -1249,13 +1253,23 @@ impl SettingsView {
                 }
                 buttons = buttons.child(self.button(
                     ("slot_save", n as usize),
-                    if saved { "Replace" } else { "Save here" },
-                    move |this, _| this.engine.send(Command::SaveSlot(Some(n))),
+                    match saved {
+                        true if self.sure == Some(("save", n)) => "Replace?",
+                        true => "Replace",
+                        false => "Save here",
+                    },
+                    move |this, cx| {
+                        if !saved || this.is_sure("save", n, cx) {
+                            this.engine.send(Command::SaveSlot(Some(n)));
+                        }
+                    },
                     cx,
                 ));
                 if saved {
-                    buttons = buttons.child(self.button(("slot_delete", n as usize), "Delete", move |this, _| {
-                        this.engine.send(Command::DeleteSlot(n))
+                    buttons = buttons.child(self.button(("slot_delete", n as usize), if self.sure == Some(("delete", n)) { "Delete?" } else { "Delete" }, move |this, cx| {
+                        if this.is_sure("delete", n, cx) {
+                            this.engine.send(Command::DeleteSlot(n));
+                        }
                     }, cx));
                 }
                 div().flex().items_center().gap(px(16.)).px(px(16.)).py(px(10.)).min_h(px(52.)).child(label).child(buttons)
@@ -1269,6 +1283,27 @@ impl SettingsView {
             note("A layout keeps where the camera was and every window's spot, size and tabs. Apps closed since are started again and their windows go back in place."),
             card(rows),
         ]
+    }
+
+    /// A saved layout is lost for good, so it takes a second click within a
+    /// few seconds. True on that one.
+    fn is_sure(&mut self, what: &'static str, n: u8, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        if self.sure.take() == Some((what, n)) {
+            return true;
+        }
+        self.sure = Some((what, n));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sure == Some((what, n)) {
+                    this.sure = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        false
     }
 
     fn about(&mut self, cx: &mut Context<Self>) -> Vec<Div> {
