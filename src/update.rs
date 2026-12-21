@@ -74,6 +74,16 @@ pub fn apply_pending() -> bool {
     if !new.exists() {
         return false;
     }
+    // This exe was put here after the download (built or copied by hand):
+    // it isn't replaced by something older.
+    let written = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let (Some(ours), Some(theirs)) = (exe().and_then(|e| written(e)), written(&new)) {
+        if ours > theirs {
+            log!("update: this exe is newer than the waiting download; dropping that");
+            let _ = std::fs::remove_file(&new);
+            return false;
+        }
+    }
     match swap() {
         Ok(()) => {
             log!("update: installed; restarting into it");

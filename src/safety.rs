@@ -26,7 +26,7 @@ pub const INSTANCE_MUTEX: PCWSTR = w!("Local\\Apeiron");
 /// Held by a running copy from before the app was called Apeiron.
 const LEGACY_MUTEX: PCWSTR = w!("Local\\infinite-canvas");
 
-/// Log files past this size are started afresh.
+/// A log past this size is set aside as `log.old.txt` and a new one started.
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 static START: OnceLock<Instant> = OnceLock::new();
@@ -48,16 +48,30 @@ pub fn log(args: Arguments) {
     }
     if let Some(f) = log.as_mut() {
         let _ = writeln!(f, "{line}").and_then(|_| f.flush());
+        if f.metadata().is_ok_and(|m| m.len() > 2 * MAX_LOG_BYTES) {
+            // A run of many days: not only at the next start, then.
+            *log = None;
+            set_log_aside();
+        }
     }
+}
+
+fn set_log_aside() {
+    let dir = data_dir();
+    let _ = std::fs::rename(dir.join("log.txt"), dir.join("log.old.txt"));
 }
 
 pub fn start_log() {
     START.get_or_init(Instant::now);
+}
+
+/// Starts a new log if it has grown long. For the one running instance.
+pub fn rotate_log() {
     let path = data_dir().join("log.txt");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
         // Drop any open handle so the next line goes to the fresh file.
         LOG.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let _ = std::fs::remove_file(path);
+        set_log_aside();
     }
 }
 

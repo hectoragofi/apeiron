@@ -117,21 +117,28 @@ pub fn apply(hide_icons: bool, takeover: bool) {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = path();
     let mut rec = Record::load_from(&path);
-    let save = |rec: &Record| {
-        if let Err(e) = rec.save_to(&path) {
+    let save = |rec: &Record| match rec.save_to(&path) {
+        Ok(()) => true,
+        Err(e) => {
             log!("takeover: couldn't write takeover.json: {e}");
+            false
         }
     };
 
-    if hide_icons && !rec.desktop_icons {
+    if hide_icons {
+        // Looked at even when recorded: a restarted Explorer shows them again.
         if explorer_icons_visible() == Some(true) {
             // Recorded first: if we die right after hiding, they come back.
-            rec.desktop_icons = true;
-            save(&rec);
-            set_explorer_icons(false);
-            log!("desktop: Explorer's desktop icons hidden");
+            // What can't be recorded (a full disk) is left as it is.
+            let had = std::mem::replace(&mut rec.desktop_icons, true);
+            if had || save(&rec) {
+                set_explorer_icons(false);
+                log!("desktop: Explorer's desktop icons hidden");
+            } else {
+                rec.desktop_icons = false;
+            }
         }
-    } else if !hide_icons && rec.desktop_icons {
+    } else if rec.desktop_icons {
         set_explorer_icons(true);
         rec.desktop_icons = false;
         save(&rec);
@@ -145,7 +152,10 @@ pub fn apply(hide_icons: bool, takeover: bool) {
         for name in TOUCHPAD_VALUES {
             rec.note_touchpad(name, touchpad_value(name));
         }
-        save(&rec);
+        if !save(&rec) {
+            log!("takeover: left off, the settings to put back couldn't be recorded");
+            return;
+        }
         if let Some(state) = rec.taskbar {
             set_taskbar_state(state | ABS_AUTOHIDE);
         }
