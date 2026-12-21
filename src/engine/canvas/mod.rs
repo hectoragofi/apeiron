@@ -158,6 +158,8 @@ pub const TIMER_HOVER: usize = 9;
 pub const TIMER_SWITCH: usize = 10;
 /// Space held over a window: still down when this fires, it's a peek.
 pub const TIMER_PEEK: usize = 11;
+/// Explorer started again; its desktop should be up by now.
+pub const TIMER_EXPLORER: usize = 12;
 const SWITCH_DELAY_MS: u32 = 140;
 /// Minimized and hidden windows remembered at most.
 const MAX_AWAY: usize = 64;
@@ -258,6 +260,8 @@ pub struct Canvas {
     paused: bool,
     /// The session is locked; nothing is visible, so the background hides.
     locked: bool,
+    /// Windows is signing out or shutting down; it may yet be cancelled.
+    session_ending: bool,
     quitting: bool,
     esc_registered: bool,
     delete_registered: bool,
@@ -446,6 +450,7 @@ impl Canvas {
             live: None,
             paused: false,
             locked: false,
+            session_ending: false,
             quitting: false,
             esc_registered: false,
             delete_registered: false,
@@ -701,6 +706,10 @@ impl Canvas {
             TIMER_HOVER => self.hover_focus(),
             TIMER_SWITCH => self.show_switcher(),
             TIMER_PEEK => self.start_peek(),
+            TIMER_EXPLORER => {
+                self.stop_timer(TIMER_EXPLORER);
+                self.reapply_system();
+            }
             desk::TIMER_DESK_RENAME => self.desk_rename_timer(),
             _ => {}
         }
@@ -769,8 +778,10 @@ impl Canvas {
 
     /// Enter steps into the window under the pointer in the overview; it's
     /// only claimed while there is one, so a search or menu keeps its own.
+    /// Nor while hovering hands the keyboard to windows: it's typed there.
     fn sync_enter_key(&mut self) {
-        let want = self.esc_registered && self.overview && self.hovered.is_some() && self.search.is_none() && self.menu.is_none();
+        let want = self.esc_registered && self.overview && self.hovered.is_some() && self.search.is_none() && self.menu.is_none()
+            && !self.cfg().hover_focus;
         if want == self.enter_registered {
             return;
         }

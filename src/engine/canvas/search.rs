@@ -78,6 +78,9 @@ impl Canvas {
         // here too, each where it was last used.
         let z: Vec<isize> = wins::app_windows(true).into_iter().map(|h| h.0 as isize).collect();
         let mut order = super::tabs::switch_order(&z, fg, |id| self.shown_tab_for(id));
+        // Windows in picture in picture are kept topmost, which says nothing
+        // about when they were last used: after the ordinary ones.
+        order.sort_by_key(|&id| self.is_pipped(id));
         order.extend(wins::minimized_windows().into_iter().map(|h| h.0 as isize));
         if order.is_empty() {
             return;
@@ -148,6 +151,9 @@ impl Canvas {
                     wins::restore(h);
                 }
                 wins::activate(h);
+                // Asked for by name: never left with the keyboard in a
+                // window that's out of sight.
+                self.fly_if_unseen(id);
             }
             return;
         }

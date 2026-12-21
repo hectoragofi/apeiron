@@ -8,7 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::engine::wins;
 use crate::shared::{EDGE_L, EDGE_T};
 
-use super::{Canvas, Win, RESIZE_WAIT};
+use super::{Canvas, Win, RESIZE_TAIL, RESIZE_WAIT};
 
 /// A window being resized by dragging its edges.
 pub(super) struct Resizing {
@@ -42,7 +42,12 @@ impl Canvas {
     /// is, never stretched, pinned at the edges not being dragged. The
     /// requested rect is drawn as an outline that follows the mouse exactly.
     pub(super) fn follow_resize(&mut self) {
-        let Some(r) = self.resizing.as_ref() else { return };
+        let dragging = self.drag.is_some();
+        let Some(r) = self.resizing.as_mut() else { return };
+        // The drag was cut short (Esc, a menu): no mouse-up will end this.
+        if !dragging && r.until.is_none() {
+            r.until = Some(Instant::now() + RESIZE_TAIL);
+        }
         let (id, e, (x, y, ww, wh)) = (r.id, r.edges, r.rect);
         let done = r.until.is_some_and(|t| Instant::now() >= t);
         let Some(w) = self.wins.iter_mut().find(|w| w.id() == id) else {

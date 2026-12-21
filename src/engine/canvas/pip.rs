@@ -493,7 +493,7 @@ impl Canvas {
     }
 
     /// The tile has arrived back: its window takes its place again.
-    fn land_pip(&mut self, id: isize) {
+    pub(super) fn land_pip(&mut self, id: isize) {
         let Some(k) = self.pip_at(id) else { return };
         let p = self.pip.tiles.remove(k);
         let step_in = p.leaving == Some(true);
@@ -639,6 +639,22 @@ impl Canvas {
                 let _ = SetWindowPos(p.tile, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             }
         }
+    }
+
+    /// The displays changed: parked windows keep their pixel on one, or
+    /// they'd stop painting (or show, where Windows moved them).
+    pub(super) fn repark_pips(&mut self) {
+        if self.pip.tiles.is_empty() {
+            return;
+        }
+        for p in &mut self.pip.tiles {
+            // Another scale may have resized it.
+            if let Some(r) = wins::window_rect(p.win.hwnd) {
+                (p.win.w, p.win.h) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+            }
+            park(p.win.hwnd, p.win.w, p.win.h);
+        }
+        self.show_cap();
     }
 
     fn show_cap(&mut self) {

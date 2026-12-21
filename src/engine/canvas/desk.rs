@@ -487,6 +487,13 @@ impl Canvas {
 
     // ---- what changes outside Apeiron -------------------------------------------------
 
+    /// `sync_system` after something else undid it (a sign-out that was
+    /// cancelled, Explorer starting again).
+    pub(super) fn reapply_system(&mut self) {
+        self.desk.applied = None;
+        self.sync_system();
+    }
+
     /// Hides Explorer's desktop icons while ours are up, and applies
     /// takeover mode, as the settings and pause say. Everything changed is
     /// recorded first (see `crate::takeover`).
@@ -518,14 +525,6 @@ impl Canvas {
             }
             self.commit(None);
         }
-        let mut n = 0;
-        for w in &self.wins {
-            let Some(r) = w.placed.or_else(|| wins::window_rect(w.hwnd)) else { continue };
-            if !wins::reachable(w.hwnd, &r) {
-                wins::send_home(w.hwnd, n, false);
-                n += 1;
-            }
-        }
-        n
+        self.bring_in_reach(false)
     }
 }

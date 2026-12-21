@@ -335,10 +335,7 @@ impl Canvas {
         }
         fit(&mut w, spot);
         w.placed = None;
-        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-        unsafe {
-            let _ = SetWindowPos(w.hwnd, None, HIDE_AT.0, HIDE_AT.1, w.w.round() as i32, w.h.round() as i32, flags);
-        }
+        park_tab(&w);
         self.parked.insert(w.id());
         self.tabbed.push(w);
     }
@@ -371,6 +368,41 @@ impl Canvas {
             self.focused = Some(id);
             wins::activate(h);
         }
+    }
+
+    /// Shows `wins[0]`, just taken out of group `g`'s hidden tabs, and gives
+    /// it the focus. In a maximized group it comes up maximized: never first
+    /// at its own size, growing.
+    fn reveal_tab(&mut self, g: usize) {
+        let h = self.wins[0].hwnd;
+        let zoomed = unsafe { IsZoomed(h) }.as_bool();
+        if self.tabs[g].zoom.is_none() || self.tabs[g].split.is_some() || zoomed || wins::is_hung(h) {
+            self.show_tab(0, true);
+            return;
+        }
+        let before = wins::window_rect(h).map(|r| (r.right - r.left, r.bottom - r.top));
+        if self.shown {
+            // The landing maximizes it (see `landing_maximized`).
+            (self.wins[0].maximized, self.wins[0].normal) = (true, before);
+            return;
+        }
+        set_transitions(h, false);
+        self.maximize_under_bar(g, 0);
+        set_transitions(h, true);
+        let Some(r) = wins::window_rect(h).filter(|_| unsafe { IsZoomed(h) }.as_bool()) else {
+            self.show_tab(0, true);
+            return;
+        };
+        let cam = (self.cam_x, self.cam_y);
+        let w = &mut self.wins[0];
+        w.inset = wins::frame_inset(h, &r);
+        (w.x, w.y) = (cam.0 + r.left as f64, cam.1 + r.top as f64);
+        (w.w, w.h) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+        w.placed = Some(r);
+        let id = w.id();
+        self.parked.remove(&id);
+        self.focused = Some(id);
+        wins::activate(h);
     }
 
     /// Shows tab `id` of its group in place of the one shown.
@@ -408,10 +440,7 @@ impl Canvas {
         if self.shown {
             self.register(0);
         }
-        self.show_tab(0, true);
-        if self.tabs[g].zoom.is_some() && self.tabs[g].split.is_none() && !self.shown {
-            self.maximize_under_bar(g, 0);
-        }
+        self.reveal_tab(g);
         if let Some(i) = self.index(old) {
             let prev = self.wins.remove(i);
             self.hide_tab(prev, spot);
@@ -584,7 +613,21 @@ impl Canvas {
         for w in &mut self.tabbed {
             w.title = wins::title(w.hwnd);
         }
-        let alive: Vec<isize> = self.wins.iter().chain(&self.away).chain(&self.tabbed).map(Win::id).collect();
+        // One its app hid (closed to the tray) is as good as closed: the next
+        // tab takes over. A minimized one keeps its place.
+        let kept = |w: &&Win| unsafe { IsWindowVisible(w.hwnd).as_bool() || IsIconic(w.hwnd).as_bool() };
+        let mut alive: Vec<isize> =
+            self.wins.iter().chain(self.away.iter().filter(kept)).chain(&self.tabbed).map(Win::id).collect();
+        // Nor is a tab gone that's on another virtual desktop; its group
+        // waits there as it is.
+        let elsewhere: Vec<isize> = self
+            .tabs
+            .iter()
+            .flat_map(|g| &g.ids)
+            .copied()
+            .filter(|&id| !alive.contains(&id) && wins::on_other_desktop(HWND(id as *mut _)))
+            .collect();
+        alive.extend(&elsewhere);
         self.remember_closed_tabs(&alive);
         for g in &mut self.tabs {
             g.ids.retain(|id| alive.contains(id));
@@ -611,6 +654,9 @@ impl Canvas {
         for gi in 0..self.tabs.len() {
             let Some((other, _)) = self.tabs[gi].split else { continue };
             let active = self.tabs[gi].active;
+            if elsewhere.contains(&active) || elsewhere.contains(&other) {
+                continue;
+            }
             match (self.index(active).is_some(), self.index(other).is_some()) {
                 (true, true) => continue,
                 (false, true) => {
@@ -641,8 +687,8 @@ impl Canvas {
             if self.shown {
                 self.register(0);
             }
-            self.show_tab(0, true);
             self.tabs[gi].active = next;
+            self.reveal_tab(gi);
             changed = true;
         }
         for g in std::mem::take(&mut self.tabs) {
@@ -804,7 +850,7 @@ impl Canvas {
             self.title_drag = Some((id, size, None));
             return;
         }
-        let t = self.drop_target(super::cursor(), id, true);
+        let t = if self.cfg().tabs_by_title_bar { self.drop_target(super::cursor(), id, true) } else { None };
         if t != target {
             self.title_drag = Some((id, size, t));
             self.dirty = true;
@@ -822,9 +868,6 @@ impl Canvas {
             self.tab_dropped(id);
         }
         if let Some(at) = target {
-            if !self.cfg().tabs_by_title_bar {
-                return;
-            }
             // Its real position first, so the group starts from the truth.
             self.follow_moves();
             self.make_tabs(&[at, id], id, at);
@@ -832,6 +875,24 @@ impl Canvas {
                 self.show_tab(i, true);
             }
         }
+    }
+}
+
+/// Moves a hidden tab's real window out of sight.
+pub(super) fn park_tab(w: &Win) {
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    unsafe {
+        let _ = SetWindowPos(w.hwnd, None, HIDE_AT.0, HIDE_AT.1, w.w.round() as i32, w.h.round() as i32, flags);
+    }
+}
+
+/// Turns Windows' own maximize animation of `h` off or back on.
+fn set_transitions(h: HWND, on: bool) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    let off = windows::core::BOOL::from(!on);
+    unsafe {
+        let size = std::mem::size_of_val(&off) as u32;
+        let _ = DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, size);
     }
 }
 
@@ -1103,6 +1164,15 @@ impl Canvas {
             self.adding = None;
             return false;
         }
+        if self.is_pipped(id) {
+            // Out of its tile, then into the tabs like any other.
+            self.land_pip(id);
+        }
+        if self.is_hidden_tab(id) {
+            self.adding = None;
+            // Already in these tabs: just switched to.
+            return self.tab_group(id) != self.tab_group(member) && self.join_tab(member, id);
+        }
         if self.index(id).is_none() {
             // Minimized: it's restored as usual, and joins when it shows.
             self.adding = Some(Adding { member, since: Some(Instant::now()), want: Some(id), known: Vec::new() });
@@ -1162,6 +1232,10 @@ impl Canvas {
     /// Window `id` joins the group of `member` as its shown tab; on the
     /// overlay the camera then goes to it.
     fn join_tab(&mut self, member: isize, id: isize) -> bool {
+        // From other tabs: only the one picked moves over.
+        if self.tab_group(id).is_some() && self.tab_group(id) != self.tab_group(member) {
+            self.detach(id, None);
+        }
         let Some(g) = self.tab_group(member) else { return false };
         let at = self.tabs[g].active;
         if self.index(at).is_none() || self.index(id).is_none() {
