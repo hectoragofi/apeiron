@@ -367,6 +367,7 @@ impl Canvas {
         }
         (self.sw, self.sh) = (sw, sh);
         mouse::set_monitors(&mons);
+        self.repark_pips();
         self.relayout_pips();
         self.shared.emit(UiEvent::Screen);
         self.update_view();
@@ -374,6 +375,10 @@ impl Canvas {
 
     pub fn set_locked(&mut self, locked: bool) {
         self.locked = locked;
+        if locked {
+            // Fingers or buttons down now are let go where we can't see it.
+            self.abort_motion();
+        }
         self.show_bg();
     }
 
@@ -389,6 +394,69 @@ impl Canvas {
         self.pending_focus = None;
         self.go_home(true);
         crate::takeover::restore_all();
+        self.session_ending = true;
+    }
+
+    /// The sign-out or shutdown was cancelled (an app had unsaved work):
+    /// carry on as before it.
+    pub fn session_stays(&mut self) {
+        if !std::mem::take(&mut self.session_ending) || self.quitting {
+            return;
+        }
+        log!("the session goes on: back to the canvas");
+        for w in &self.tabbed {
+            super::tabs::park_tab(w);
+            self.parked.insert(w.id());
+        }
+        self.reapply_system();
+        if !self.paused {
+            self.back_to_canvas();
+        }
+    }
+
+    /// Moves every window that's out of reach onto the screen, its spot on
+    /// the canvas kept: where it's put is noted as our doing (`placed`), so
+    /// it isn't mistaken for a move by the user. Returns how many moved.
+    pub(super) fn bring_in_reach(&mut self, wait: bool) -> usize {
+        let mut n = 0;
+        for w in &mut self.wins {
+            let Some(r) = w.placed.or_else(|| wins::window_rect(w.hwnd)) else { continue };
+            if wins::reachable(w.hwnd, &r) {
+                continue;
+            }
+            if unsafe { IsZoomed(w.hwnd) }.as_bool() {
+                // It comes back at its normal size.
+                if let Some((nw, nh)) = wins::normal_size(w.hwnd) {
+                    (w.w, w.h) = (nw as f64, nh as f64);
+                }
+                (w.maximized, w.normal) = (false, None);
+            }
+            let (x, y) = wins::send_home(w.hwnd, n, wait && !wins::is_hung(w.hwnd));
+            w.placed = Some(RECT { left: x, top: y, right: x + w.w as i32, bottom: y + w.h as i32 });
+            n += 1;
+        }
+        n
+    }
+
+    /// After `bring_in_reach`, with the canvas on again: windows return to
+    /// their canvas spots, and the view to the one in use if that left it.
+    fn back_to_canvas(&mut self) {
+        if !self.attached || self.shown || self.quitting || !self.cfg().canvas {
+            return;
+        }
+        // Moves by hand meanwhile that are still waiting to be looked at.
+        self.follow_moves();
+        self.place_windows(false);
+        let fg = unsafe { GetForegroundWindow() };
+        self.fly_if_unseen(fg.0 as isize);
+    }
+
+    /// Takes the camera to window `id` if it's on the canvas out of reach.
+    pub(super) fn fly_if_unseen(&mut self, id: isize) {
+        let Some(w) = self.index(id).filter(|_| !self.shown).map(|i| &self.wins[i]) else { return };
+        if w.placed.is_some_and(|r| !wins::reachable(w.hwnd, &r)) {
+            self.focus_window(id);
+        }
     }
 
     /// Lets go of a minimized or hidden window's spot: its placeholder goes,
@@ -411,6 +479,8 @@ impl Canvas {
             // Off from the tray: every window back at 1:1, none out of reach.
             let n = self.all_back_on_screen();
             log!("paused ({n} windows brought on screen)");
+        } else {
+            self.back_to_canvas();
         }
         self.sync_system();
         self.show_bg();
@@ -427,15 +497,10 @@ impl Canvas {
                 (self.cam_x, self.cam_y) = self.origin;
                 self.commit(None);
             }
-            let mut n = 0;
-            for w in &self.wins {
-                let Some(r) = w.placed.or_else(|| wins::window_rect(w.hwnd)) else { continue };
-                if !wins::reachable(w.hwnd, &r) {
-                    wins::send_home(w.hwnd, n, false);
-                    n += 1;
-                }
-            }
+            let n = self.bring_in_reach(false);
             log!("infinite canvas off: tabs only ({n} windows brought on screen)");
+        } else {
+            self.back_to_canvas();
         }
         self.show_bg();
         self.dirty = true;
@@ -1037,14 +1102,7 @@ impl Canvas {
         self.dirty = true;
         // Judge each window by where we sent it, not where it is: a busy app
         // may not have moved yet. A move queued now lands after that one.
-        let mut n = 0;
-        for w in &self.wins {
-            let Some(r) = w.placed.or_else(|| wins::window_rect(w.hwnd)) else { continue };
-            if !wins::reachable(w.hwnd, &r) {
-                wins::send_home(w.hwnd, n, wait && !wins::is_hung(w.hwnd));
-                n += 1;
-            }
-        }
+        let mut n = self.bring_in_reach(wait);
         // Then anything else out of reach (minimized, hidden, moved by hand).
         if !wait {
             std::thread::sleep(Duration::from_millis(150));

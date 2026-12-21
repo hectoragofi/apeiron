@@ -154,6 +154,35 @@ pub fn is_cloaked(h: HWND) -> bool {
     cloaked != 0
 }
 
+/// `h` is on another virtual desktop. Cloaked alone doesn't say so: closed
+/// or suspended Store apps leave cloaked windows behind too.
+pub fn on_other_desktop(h: HWND) -> bool {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
+    if !unsafe { IsWindow(Some(h)) }.as_bool() || !is_cloaked(h) {
+        return false;
+    }
+    unsafe {
+        CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL)
+            .and_then(|m| m.IsWindowOnCurrentVirtualDesktop(h))
+            .is_ok_and(|here| !here.as_bool())
+    }
+}
+
+/// Puts `h` in front of the other ordinary windows, under `overlay`, without
+/// activating it. Windows ignores `HWND_TOP` from a background app, but not
+/// a trip through the topmost band.
+pub fn raise_under(h: HWND, overlay: HWND) {
+    if unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0 {
+        return;
+    }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    unsafe {
+        let _ = SetWindowPos(h, Some(overlay), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+    }
+}
+
 /// The app has stopped answering messages; anything synchronous would hang.
 pub fn is_hung(h: HWND) -> bool {
     unsafe { IsHungAppWindow(h).as_bool() }
@@ -620,8 +649,9 @@ fn rescue_spot(n: usize) -> (i32, i32) {
 }
 
 /// Moves `h` to the `n`th rescue spot. Unless `wait`, the move is queued to
-/// the app, so it lands after any move already queued there.
-pub fn send_home(h: HWND, n: usize, wait: bool) {
+/// the app, so it lands after any move already queued there. Returns the
+/// spot.
+pub fn send_home(h: HWND, n: usize, wait: bool) -> (i32, i32) {
     let (x, y) = rescue_spot(n);
     let mut flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
     if !wait {
@@ -639,6 +669,7 @@ pub fn send_home(h: HWND, n: usize, wait: bool) {
         }
         let _ = SetWindowPos(h, None, x, y, 0, 0, flags);
     }
+    (x, y)
 }
 
 /// Brings every window the user couldn't reach back onto the primary
@@ -724,7 +755,7 @@ pub fn save_parked(parked: &HashSet<isize>) {
             _ => Ok(()),
         }
     } else {
-        std::fs::write(&path, live.join("\n"))
+        crate::settings::write_whole(&path, &live.join("\n"))
     };
     if let Err(e) = result {
         log!("couldn't update {}: {e}", path.display());
@@ -750,8 +781,7 @@ pub fn save_raised(raised: &HashSet<isize>) {
             _ => Ok(()),
         }
     } else {
-        std::fs::write(&path, raised.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("
-"))
+        crate::settings::write_whole(&path, &raised.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("\n"))
     };
     if let Err(e) = result {
         log!("couldn't update {}: {e}", path.display());

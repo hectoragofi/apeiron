@@ -77,10 +77,21 @@ fn open_on(cx: &mut App, shared: &Shared, engine: &EngineHandle, page: Option<Pa
             recording: None,
             record_hint: false,
             layout_reset: false,
+            sure: None,
             thumbs: HashMap::new(),
             slots: Slots::load(),
         });
         window.focus(&view.read(cx).focus);
+        view.update(cx, |_, cx| {
+            cx.observe_window_activation(window, |this: &mut SettingsView, window, cx| {
+                // Gone to another app mid-recording: the shortcuts work there.
+                if !window.is_window_active() {
+                    this.stop_recording(cx);
+                }
+                cx.notify();
+            })
+            .detach();
+        });
         view
     });
     match opened {
@@ -358,6 +369,8 @@ struct SettingsView {
     record_hint: bool,
     /// "Reset saved layout" was pressed while this window was open.
     layout_reset: bool,
+    /// The layout button (and its slot) clicked once, waiting for the second.
+    sure: Option<(&'static str, u8)>,
     /// Small previews of background pictures, made off the UI thread.
     thumbs: HashMap<PathBuf, Thumb>,
     /// The saved layout slots, as last read.
@@ -408,6 +421,7 @@ impl SettingsView {
         self.stop_recording(cx);
         self.page = page;
         self.picking = None;
+        self.sure = None;
         cx.notify();
     }
 
@@ -462,8 +476,9 @@ impl SettingsView {
                     self.apply(cx, |s| {
                         // One shortcut per action: whatever had it lets go.
                         for other in Key::all() {
+                            let clash = clashes((other, &other.get(s)), (key, &combo));
                             let f = other.field(s);
-                            if *f == combo {
+                            if clash {
                                 f.clear();
                             }
                         }
@@ -694,7 +709,9 @@ impl SettingsView {
             GestureStyle::Canvas => {
                 "Two fingers stay the app's. Three fingers pan and pinch from anywhere; four-finger swipes do what they're set to below (up opens the overview), tap for the overview, spread for the desktop."
             }
-            GestureStyle::Classic => "Like Canvas, but two fingers can also pan over the empty desktop (below).",
+            GestureStyle::Classic => {
+                "Two fingers can also pan over the empty desktop (below). Four-finger swipes and taps do what they're set to; spreading four fingers does nothing."
+            }
         };
         row("Gestures", hint).child(
             div()
@@ -770,8 +787,9 @@ impl SettingsView {
                         let default = key.get(&Settings::default());
                         this.apply(cx, |s| {
                             for other in Key::all() {
+                                let clash = clashes((other, &other.get(s)), (key, &default));
                                 let f = other.field(s);
-                                if *f == default {
+                                if clash {
                                     f.clear();
                                 }
                             }
@@ -967,7 +985,7 @@ impl SettingsView {
             ]),
             section("Gestures"),
             note(
-                "Four-finger gestures only reach Apeiron once Windows' own are off: Settings › Bluetooth & devices › Touchpad › Four-finger gestures › Nothing.",
+                "Three- and four-finger gestures only reach Apeiron alone once Windows' own are off: Settings › Bluetooth & devices › Touchpad › Three- and Four-finger gestures › Nothing. Or turn on General › Take over from Windows, which does it for you.",
             ),
             card(gestures),
         ]
@@ -1073,14 +1091,14 @@ impl SettingsView {
                     |s| &mut s.place_new,
                     cx,
                 ),
-                self.toggle(
+                idle_unless(s.place_new, self.toggle(
                     "place_new_idle",
                     "Also for windows opened at 1:1",
-                    "Windows you open outside the overview (from the taskbar, Start or Raycast) join the rows too, and the camera follows. Off: they open in front of you.",
+                    "Windows you open outside the overview (from the taskbar, Start or Raycast) join the rows too, and the camera follows. Off: they open in front of you. Needs the setting above.",
                     s.place_new_idle,
                     |s| &mut s.place_new_idle,
                     cx,
-                ),
+                )),
                 self.toggle(
                     "tidy_on_launch",
                     "Tidy up on launch",
@@ -1123,14 +1141,14 @@ impl SettingsView {
                     |s| &mut s.land_framed,
                     cx,
                 ),
-                self.toggle(
+                idle_unless(s.flick > 0.0, self.toggle(
                     "magnetic_flick",
                     "Flick to the next window",
-                    "A flick stops on the window in that direction.",
+                    "A flick stops on the window in that direction. Needs Touchpad › Flick momentum.",
                     s.magnetic_flick,
                     |s| &mut s.magnetic_flick,
                     cx,
-                ),
+                )),
                 self.toggle(
                     "zoom_fit",
                     "Snap zoom to fit",
@@ -1169,7 +1187,7 @@ impl SettingsView {
                 self.toggle(
                     "hover_focus",
                     "Type into the window under the pointer",
-                    "In the overview, hovering a window gives it the keyboard.",
+                    "In the overview, hovering a window gives it the keyboard, Enter included. Esc still leaves the overview.",
                     s.hover_focus,
                     |s| &mut s.hover_focus,
                     cx,
@@ -1235,13 +1253,23 @@ impl SettingsView {
                 }
                 buttons = buttons.child(self.button(
                     ("slot_save", n as usize),
-                    if saved { "Replace" } else { "Save here" },
-                    move |this, _| this.engine.send(Command::SaveSlot(Some(n))),
+                    match saved {
+                        true if self.sure == Some(("save", n)) => "Replace?",
+                        true => "Replace",
+                        false => "Save here",
+                    },
+                    move |this, cx| {
+                        if !saved || this.is_sure("save", n, cx) {
+                            this.engine.send(Command::SaveSlot(Some(n)));
+                        }
+                    },
                     cx,
                 ));
                 if saved {
-                    buttons = buttons.child(self.button(("slot_delete", n as usize), "Delete", move |this, _| {
-                        this.engine.send(Command::DeleteSlot(n))
+                    buttons = buttons.child(self.button(("slot_delete", n as usize), if self.sure == Some(("delete", n)) { "Delete?" } else { "Delete" }, move |this, cx| {
+                        if this.is_sure("delete", n, cx) {
+                            this.engine.send(Command::DeleteSlot(n));
+                        }
                     }, cx));
                 }
                 div().flex().items_center().gap(px(16.)).px(px(16.)).py(px(10.)).min_h(px(52.)).child(label).child(buttons)
@@ -1255,6 +1283,27 @@ impl SettingsView {
             note("A layout keeps where the camera was and every window's spot, size and tabs. Apps closed since are started again and their windows go back in place."),
             card(rows),
         ]
+    }
+
+    /// A saved layout is lost for good, so it takes a second click within a
+    /// few seconds. True on that one.
+    fn is_sure(&mut self, what: &'static str, n: u8, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        if self.sure.take() == Some((what, n)) {
+            return true;
+        }
+        self.sure = Some((what, n));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sure == Some((what, n)) {
+                    this.sure = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        false
     }
 
     fn about(&mut self, cx: &mut Context<Self>) -> Vec<Div> {
@@ -1357,7 +1406,7 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.shared.settings();
         let page = self.page;
         let body = match page {
@@ -1369,7 +1418,7 @@ impl Render for SettingsView {
             Page::Camera => self.camera(&s, cx),
             Page::About => self.about(cx),
             Page::Background => self.background_page(&s, cx),
-            Page::Manual => self.manual(&s),
+            Page::Manual => self.manual(&s, window.is_window_active()),
             Page::Layouts => self.layouts(&s, cx),
         };
         let header = (page != Page::About).then(|| {
@@ -1396,6 +1445,9 @@ impl Render for SettingsView {
                     .pt(px(26.))
                     .pb(px(32.))
                     .children(header)
+                    .when(!s.canvas && matches!(page, Page::Touchpad | Page::Mouse | Page::Canvas | Page::Camera), |d| {
+                        d.child(note("The infinite canvas is off (General), so nothing but tabs on this page does anything now.").mt(px(18.)))
+                    })
                     .children(body)
                     .child(dim("Changes apply right away.").mt(px(22.)).text_size(px(11.))),
             );
@@ -1411,6 +1463,23 @@ impl Render for SettingsView {
             .child(self.sidebar(cx))
             .child(content)
     }
+}
+
+/// Whether two shortcuts want the same keys. One that stands for 1 to 9
+/// (`Key::TabN`, `Key::LayoutN`) wants all nine.
+fn clashes((a, ka): (Key, &str), (b, kb): (Key, &str)) -> bool {
+    if ka.is_empty() || kb.is_empty() {
+        return false;
+    }
+    let nine = |k: Key| matches!(k, Key::TabN | Key::LayoutN);
+    let digit = |s: &str| s.rsplit('+').next().is_some_and(|k| matches!(k.as_bytes(), [b'1'..=b'9']));
+    ka == kb || (nine(a) || nine(b)) && digit(ka) && digit(kb) && hotkey::with_key(ka, "1") == hotkey::with_key(kb, "1")
+}
+
+/// A row that has no say while another setting is as it is: still there,
+/// still usable, but quiet.
+fn idle_unless(on: bool, row: Div) -> Div {
+    if on { row } else { row.opacity(0.45) }
 }
 
 fn dim(text: impl Into<SharedString>) -> Div {
@@ -1494,4 +1563,20 @@ fn cap(k: impl Into<SharedString>) -> Div {
 /// A shortcut that can't be changed, for reference.
 fn fixed(label: &'static str, keys: &[&'static str]) -> Div {
     row(label, "").child(div().flex_none().flex().gap(px(4.)).children(keys.iter().map(|k| cap(*k))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clashes, Key};
+
+    #[test]
+    fn a_family_of_nine_clashes_with_any_of_its_digits() {
+        let c = |a, ka, b, kb| clashes((a, ka), (b, kb));
+        assert!(c(Key::Overview, "Ctrl+Alt+3", Key::TabN, "Ctrl+Alt+1"));
+        assert!(c(Key::LayoutN, "Ctrl+Alt+1", Key::TabN, "Ctrl+Alt+1"));
+        assert!(!c(Key::Overview, "Ctrl+Alt+Shift+3", Key::TabN, "Ctrl+Alt+1"));
+        assert!(!c(Key::Overview, "Ctrl+Alt+3", Key::Find, "Ctrl+Alt+1"));
+        assert!(!c(Key::Overview, "", Key::TabN, ""));
+        assert!(!c(Key::Overview, "Ctrl+Alt+0", Key::TabN, "Ctrl+Alt+1"));
+    }
 }

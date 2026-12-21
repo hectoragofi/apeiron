@@ -54,6 +54,8 @@ pub const WM_APP_DESK: u32 = WM_APP + 40;
 pub const WM_APP_DESK_RENAME: u32 = WM_APP + 41;
 /// Win+Tab or Win+D in takeover mode (`keys::TAKEOVER_*` in `wparam`).
 pub const WM_APP_TAKEOVER: u32 = WM_APP + 42;
+/// From the keyboard hook: AltGr went down (`wparam` 1) or up (0).
+pub const WM_APP_ALTGR: u32 = WM_APP + 43;
 /// From the keyboard hook, in the overview: Ctrl+S (`wparam` 0) saves the
 /// layout, a digit restores that slot.
 pub const WM_APP_SLOT: u32 = WM_APP + 21;
@@ -329,6 +331,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_canvas(|c| c.desk_rename_done(wp.0 == 1));
             return LRESULT(0);
         }
+        WM_APP_ALTGR => {
+            keys::altgr_held(hwnd, wp.0 == 1);
+            return LRESULT(0);
+        }
         WM_APP_TAKEOVER => {
             with_canvas(|c| c.takeover_key(wp.0));
             return LRESULT(0);
@@ -452,9 +458,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(1);
         }
         WM_ENDSESSION => {
-            if wp.0 != 0 {
-                with_canvas(|c| c.end_session());
-            }
+            with_canvas(|c| if wp.0 != 0 { c.end_session() } else { c.session_stays() });
             return LRESULT(0);
         }
         WM_WTSSESSION_CHANGE => match wp.0 {
@@ -466,9 +470,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             _ => {}
         },
+        m if m == taskbar_created() => {
+            // Explorer started again: its icons are back up. Its desktop
+            // comes a moment after its taskbar.
+            SetTimer(Some(hwnd), canvas::TIMER_EXPLORER, 2000, None);
+        }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// The message Explorer broadcasts when it (re)starts.
+fn taskbar_created() -> u32 {
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
 
 #[cfg(test)]

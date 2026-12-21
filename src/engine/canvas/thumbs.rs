@@ -62,9 +62,7 @@ impl Canvas {
         self.arm_peek();
         self.dirty = true;
         if let Some(h) = self.pending_focus.take() {
-            unsafe {
-                let _ = SetForegroundWindow(h);
-            }
+            wins::activate(h);
             self.focused = Some(h.0 as isize);
         }
         self.place_pending();

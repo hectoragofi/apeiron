@@ -140,7 +140,10 @@ impl Canvas {
                 m.item("Minimize", "", MenuAction::Minimize(vec![id]));
                 m.danger("Close", "Del", MenuAction::Close(vec![id]));
                 if same.len() > 1 {
-                    m.danger(&format!("Close all {app} windows"), "", MenuAction::Close(same));
+                    // Its tabs that aren't showing are its windows too.
+                    let hidden = self.tabbed.iter().filter(|o| o.exe == exe).map(Win::id);
+                    let all = same.into_iter().chain(hidden).collect();
+                    m.danger(&format!("Close all {app} windows"), "", MenuAction::Close(all));
                 }
             }
             Some(id) => {
@@ -333,7 +336,9 @@ impl Canvas {
     }
 
     fn syscommand(&mut self, ids: &[isize], cmd: u32) {
-        for w in self.wins.iter().filter(|w| ids.contains(&w.id())) {
+        // Hidden tabs can be closed, nothing else.
+        let hidden = self.tabbed.iter().filter(|_| cmd == SC_CLOSE);
+        for w in self.wins.iter().chain(hidden).filter(|w| ids.contains(&w.id())) {
             unsafe {
                 let _ = PostMessageW(Some(w.hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
             }

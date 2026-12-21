@@ -28,6 +28,9 @@ pub struct SlotWin {
     pub h: f64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub maximized: bool,
+    /// A maximized one's size when it isn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<(i32, i32)>,
     /// How to start it again: its exe's full path...
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
@@ -51,11 +54,21 @@ impl SlotWin {
 }
 
 /// Arguments that only make sense from whoever started the process (COM
-/// servers, a packaged app's host) are dropped: started by hand, it
-/// opens a plain window instead.
+/// servers, a packaged app's host), or that start it without a window (a
+/// browser kept running in the background), are dropped: started by hand,
+/// it opens a plain window instead.
 fn launch_args(args: &str) -> String {
     let lower = args.to_ascii_lowercase();
-    if ["-embedding", "/embedding", "-servername:", "/automation"].iter().any(|a| lower.contains(a)) {
+    const NOT_BY_HAND: [&str; 7] = [
+        "-embedding",
+        "/embedding",
+        "-servername:",
+        "/automation",
+        "--no-startup-window",
+        "--win-session-start",
+        "--from-installer",
+    ];
+    if NOT_BY_HAND.iter().any(|a| lower.contains(a)) {
         String::new()
     } else {
         args.to_string()
@@ -245,7 +258,7 @@ mod tests {
     }
 
     fn win(k: WinKey, x: f64) -> SlotWin {
-        SlotWin { key: k, x, y: 0.0, w: 800.0, h: 600.0, maximized: false, path: String::new(), aumid: String::new(), args: String::new() }
+        SlotWin { key: k, x, y: 0.0, w: 800.0, h: 600.0, maximized: false, normal: None, path: String::new(), aumid: String::new(), args: String::new() }
     }
 
     fn slot(n: u8, saved: u64, windows: Vec<SlotWin>) -> Slot {

@@ -75,6 +75,7 @@ pub fn register_hotkeys(hwnd: HWND, s: &Settings, suspended: bool) -> Vec<String
         bindings.push((HOTKEY_SLOT_1 + n - 1, key, s.key_layout_n.clone()));
     }
     let mut failed = Vec::new();
+    let mut altgr_keys = Vec::new();
     for (id, key, setting) in bindings {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), id);
@@ -84,14 +85,66 @@ pub fn register_hotkeys(hwnd: HWND, s: &Settings, suspended: bool) -> Vec<String
         }
         let Some((mods, vk)) = crate::hotkey::parse(&key) else { continue };
         let mods = HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT;
+        if mods.contains(MOD_CONTROL | MOD_ALT) {
+            altgr_keys.push((id, mods, vk));
+        }
         if let Err(e) = unsafe { RegisterHotKey(Some(hwnd), id, mods, vk) } {
+            altgr_keys.retain(|k| k.0 != id);
             log!("warning: couldn't register {key}: {}", e.message());
             if !failed.contains(&setting) {
                 failed.push(setting);
             }
         }
     }
+    ALTGR_KEYS.set(altgr_keys);
+    if ALTGR.load(Ordering::Acquire) {
+        altgr_held(hwnd, true);
+    }
     failed
+}
+
+// ---- AltGr -------------------------------------------------------------------
+
+/// AltGr is held, on a layout that has one.
+static ALTGR: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The registered shortcuts AltGr would set off (the engine's thread).
+    static ALTGR_KEYS: std::cell::RefCell<Vec<(i32, HOT_KEY_MODIFIERS, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Windows turns AltGr into Ctrl+Alt, so on most European layouts typing
+/// @, € or { would set off a Ctrl+Alt shortcut instead. While AltGr is held
+/// those shortcuts are let go; the left Ctrl and Alt keys still work them.
+pub fn altgr_held(hwnd: HWND, held: bool) {
+    ALTGR_KEYS.with_borrow(|keys| {
+        for &(id, mods, vk) in keys {
+            unsafe {
+                let _ = if held { UnregisterHotKey(Some(hwnd), id) } else { RegisterHotKey(Some(hwnd), id, mods, vk) };
+            }
+        }
+    });
+}
+
+/// The scan code of the left Ctrl press Windows makes up when AltGr goes
+/// down. Layouts without an AltGr never send it.
+const ALTGR_CTRL: u32 = 0x21D;
+
+/// Watches AltGr go down and up. Never swallows anything.
+fn watch_altgr(k: &KBDLLHOOKSTRUCT, msg: u32) {
+    let vk = VIRTUAL_KEY(k.vkCode as u16);
+    let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let held = if vk == VK_LCONTROL && k.scanCode == ALTGR_CTRL {
+        down
+    } else {
+        // Its release went to a screen we don't see (the lock screen, an
+        // administrator prompt).
+        let up = vk != VK_RMENU && unsafe { GetAsyncKeyState(VK_RMENU.0 as i32) } >= 0;
+        ALTGR.load(Ordering::Acquire) && !up
+    };
+    if ALTGR.swap(held, Ordering::AcqRel) != held {
+        post(super::WM_APP_ALTGR, held as usize);
+    }
 }
 
 /// Starts the hook thread; switcher messages go to `engine`.
@@ -141,6 +194,7 @@ fn tap_mask_key() {
 unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        watch_altgr(k, wp.0 as u32);
         if takeover(k, wp.0 as u32) {
             return LRESULT(1);
         }
@@ -194,6 +248,8 @@ fn takeover(k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
     if !(held(VK_LWIN) || held(VK_RWIN)) || [VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(held) {
         return false;
     }
+    // Not a lone tap of the Windows key any more (see `launcher`).
+    WIN.store(2, Ordering::Release);
     // Auto-repeat: still ours, but only the first press acts.
     if TAKEN.swap(vk.0 as u8, Ordering::AcqRel) != vk.0 as u8 {
         // Windows saw the Windows key go down and nothing else: it would
@@ -279,7 +335,9 @@ fn launcher(k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
         return false;
     }
     let held = |v: VIRTUAL_KEY| unsafe { GetAsyncKeyState(v.0 as i32) } < 0;
-    if [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(held) {
+    // AltGr types (it holds Ctrl and Alt down for as long).
+    let altgr = ALTGR.load(Ordering::Acquire);
+    if held(VK_LWIN) || held(VK_RWIN) || (!altgr && (held(VK_CONTROL) || held(VK_MENU))) {
         return false;
     }
     if capturing {
@@ -318,7 +376,7 @@ fn pointer_on_overlay() -> bool {
     (0..n).any(|i| OVERLAYS[i].load(Ordering::Acquire) == hit)
 }
 
-/// The character the key types with the current Shift and Caps Lock, in
+/// The character the key types with the current Shift, AltGr and Caps Lock, in
 /// the keyboard layout of the app in front. None for dead keys, keys that
 /// type nothing and control characters.
 fn typed_char(k: &KBDLLHOOKSTRUCT) -> Option<char> {
@@ -328,6 +386,10 @@ fn typed_char(k: &KBDLLHOOKSTRUCT) -> Option<char> {
         let mut state = [0u8; 256];
         if GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 {
             state[VK_SHIFT.0 as usize] = 0x80;
+        }
+        if ALTGR.load(Ordering::Acquire) {
+            state[VK_CONTROL.0 as usize] = 0x80;
+            state[VK_MENU.0 as usize] = 0x80;
         }
         if GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 {
             state[VK_CAPITAL.0 as usize] = 1;
@@ -512,6 +574,14 @@ fn handle(k: &KBDLLHOOKSTRUCT, msg: u32) -> Option<bool> {
     if !switching {
         return None;
     }
+    // Alt was let go where we couldn't see it (the lock screen, an
+    // administrator prompt): the switcher is over, and this key is typing.
+    let alt = matches!(vk, VK_MENU | VK_LMENU | VK_RMENU);
+    if !alt && unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } >= 0 {
+        SWITCHING.store(false, Ordering::Release);
+        post(WM_APP_SWITCH_END, END_CANCEL);
+        return None;
+    }
     match vk {
         VK_MENU | VK_LMENU | VK_RMENU if !down => {
             SWITCHING.store(false, Ordering::Release);
@@ -532,8 +602,11 @@ fn handle(k: &KBDLLHOOKSTRUCT, msg: u32) -> Option<bool> {
             Some(true)
         }
         VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU | VK_LMENU | VK_RMENU => None,
-        // Anything else while switching would reach the app as Alt+key.
-        _ => Some(true),
+        // Anything else while switching would reach the app as Alt+key. The
+        // release of a key held since before still has to get there, or it
+        // would stay down.
+        _ if down => Some(true),
+        _ => None,
     }
 }
 

@@ -13,8 +13,8 @@ use std::cell::{Cell, RefCell};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, AnyElement, Div, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString,
-    Styled,
+    div, px, AnyElement, App, Div, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    SharedString, Styled,
 };
 
 use super::canvas_view::win_bounds;
@@ -39,14 +39,35 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// The engine's `SearchState::seed` that `QUERY` was last taken from.
     static SEED: Cell<u32> = const { Cell::new(0) };
+    /// Wheel travel that hasn't made a whole row yet, pixels.
+    static WHEEL: Cell<f32> = const { Cell::new(0.) };
+    /// How far the list is scrolled.
+    static SCROLL: RefCell<Scroll> = const { RefCell::new(Scroll { first: 0, selected: 0, query: String::new() }) };
 }
+
+/// The first line of the list in view, and what was selected and typed when
+/// it was last settled: the list only follows a selection that moved.
+struct Scroll {
+    first: usize,
+    selected: usize,
+    query: String,
+}
+
+/// How much of a long query the field shows: its end, where the typing is.
+const FIELD_CHARS: usize = 46;
 
 /// Windows matching `query` by title or exe name (case-insensitive), best
 /// first: title prefix, exe prefix, a word in the title starting with it,
-/// then plain substring matches. Ties keep window order (topmost first), and
+/// then plain substring matches, then all its words in any order. Ties keep window order (topmost first), and
 /// an empty query matches everything in window order.
 pub fn rank(query: &str, wins: &[WinInfo]) -> Vec<isize> {
     let q = query.trim().to_lowercase();
+    // Several words that don't appear just so: each somewhere, in any order.
+    let words: Vec<&str> = q.split_whitespace().collect();
+    let tier = |q: &str, w: &WinInfo| {
+        let each = || words.iter().map(|q| tier(q, w)).collect::<Option<Vec<_>>>().map(|_| 5);
+        tier(q, w).or_else(|| if words.len() > 1 { each() } else { None })
+    };
     let mut hits: Vec<(u8, isize)> = wins.iter().filter_map(|w| Some((tier(&q, w)?, w.id))).collect();
     hits.sort_by_key(|&(tier, _)| tier);
     hits.into_iter().map(|(_, id)| id).collect()
@@ -96,6 +117,8 @@ fn tier(q: &str, w: &WinInfo) -> Option<u8> {
     }
     let title = w.title.to_lowercase();
     let exe = w.exe.to_lowercase();
+    // Not the ending: every window would match "ex".
+    let exe = exe.strip_suffix(".exe").unwrap_or(&exe);
     if title.starts_with(q) {
         Some(0)
     } else if exe.starts_with(q) {
@@ -150,8 +173,31 @@ fn visible_lines(state: &SearchState) -> Vec<Line> {
         .iter()
         .position(|&l| l == Line::Win(k) || state.selected_app().is_some() && l == Line::App(k - state.results.len()))
         .unwrap_or(0);
-    let first = (at + 1).saturating_sub(MAX_ROWS);
+    // The first app brings its heading along.
+    let top = if at > 0 && all[at - 1] == Line::Apps { at - 1 } else { at };
+    let first = SCROLL.with_borrow_mut(|s| {
+        if s.query != state.query {
+            (s.first, s.query) = (0, state.query.clone());
+        }
+        if s.first == 0 || s.selected != k {
+            s.first = keep_in_view(s.first, top, at);
+            s.selected = k;
+        }
+        s.first = s.first.min(all.len().saturating_sub(MAX_ROWS));
+        s.first
+    });
     all.into_iter().skip(first).take(MAX_ROWS).collect()
+}
+
+/// The first line in view, moved as little as it takes for lines `top` to
+/// `at` to be among the MAX_ROWS shown.
+fn keep_in_view(first: usize, top: usize, at: usize) -> usize {
+    first.min(top).max((at + 1).saturating_sub(MAX_ROWS))
+}
+
+/// Scrolls the list by `rows`; the selection stays where it is.
+fn scroll_by(rows: i32) {
+    SCROLL.with_borrow_mut(|s| s.first = s.first.saturating_add_signed(rows as isize));
 }
 
 fn list_height(state: &SearchState) -> f64 {
@@ -170,6 +216,7 @@ pub fn render(snap: &Snapshot, mon: Monitor, show_panel: bool, engine: &EngineHa
     let Some(state) = snap.search.as_ref() else {
         ACTIVE.set(false);
         QUERY.with(|q| q.borrow_mut().clear());
+        SCROLL.with_borrow_mut(|s| *s = Scroll { first: 0, selected: 0, query: String::new() });
         return None;
     };
     if show_panel {
@@ -205,6 +252,18 @@ pub fn render(snap: &Snapshot, mon: Monitor, show_panel: bool, engine: &EngineHa
             .overflow_hidden()
             // Clicks and scrolls on the panel stay off the canvas below it.
             .occlude()
+            .on_scroll_wheel(|ev, window, _| {
+                let dy = f32::from(ev.delta.pixel_delta(px(ROW_H as f32)).y);
+                WHEEL.with(|w| {
+                    let y = w.get() - dy;
+                    let rows = (y / ROW_H as f32).trunc();
+                    w.set(y - rows * ROW_H as f32);
+                    if rows != 0. {
+                        scroll_by(rows as i32);
+                        window.refresh();
+                    }
+                });
+            })
             .child(if state.switcher { switcher_title() } else { field(&state.query, state.launcher) })
             .when(list_height(state) > 0.0, |p| p.child(results(snap, state, engine)))
             .child(footer(state));
@@ -232,7 +291,10 @@ fn field(query: &str, launcher: bool) -> Div {
         let hint = if launcher { "Find a window or app" } else { "Find a window" };
         div().text_color(theme::color(theme::TEXT_DIM)).child(hint)
     } else {
-        div().text_color(theme::color(theme::TEXT)).child(SharedString::from(query.to_string()))
+        let n = query.chars().count();
+        let end: String = query.chars().skip(n.saturating_sub(FIELD_CHARS)).collect();
+        let end = if n > FIELD_CHARS { format!("\u{2026}{end}") } else { end };
+        div().text_color(theme::color(theme::TEXT)).child(SharedString::from(end))
     };
     let caret = div().w(px(2.)).h(px(22.)).rounded(px(1.)).bg(theme::color(theme::ACCENT));
     let row = div().flex().items_center().gap(px(1.)).min_w_0().overflow_hidden();
@@ -429,7 +491,7 @@ fn ring(snap: &Snapshot, w: &WinInfo, mon: Monitor, scale: f32) -> AnyElement {
 
 /// Typing edits the query, ↑/↓ (and Tab) move the selection, Enter opens
 /// the selected window and Esc closes the search.
-pub fn on_key(ev: &KeyDownEvent, engine: &EngineHandle) {
+pub fn on_key(ev: &KeyDownEvent, engine: &EngineHandle, cx: &App) {
     if !ACTIVE.get() {
         return;
     }
@@ -451,6 +513,12 @@ pub fn on_key(ev: &KeyDownEvent, engine: &EngineHandle) {
         "backspace" => edit(engine, |q| {
             q.pop();
         }),
+        "v" if m.control && !m.alt => {
+            let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+            // One line, and not a whole document.
+            let line: String = text.trim().lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect();
+            edit(engine, |q| q.push_str(&line));
+        }
         _ => {
             // Ctrl+Alt is AltGr on many layouts and types real characters.
             let plain = m.control == m.alt && !m.platform;
@@ -476,6 +544,27 @@ fn edit(engine: &EngineHandle, f: impl FnOnce(&mut String)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_scrolls_only_as_far_as_it_must() {
+        assert_eq!(keep_in_view(0, 3, 3), 0);
+        assert_eq!(keep_in_view(0, 11, 11), 12 - MAX_ROWS);
+        // Back up inside the rows shown: it stays put.
+        assert_eq!(keep_in_view(5, 10, 10), 5);
+        assert_eq!(keep_in_view(5, 5, 5), 5);
+        assert_eq!(keep_in_view(5, 4, 4), 4);
+        // The first app shows with its heading.
+        assert_eq!(keep_in_view(5, 3, 4), 3);
+    }
+
+    #[test]
+    fn the_exe_ending_matches_nothing_and_words_match_in_any_order() {
+        let wins = [win(1, "Inbox", "Mail.exe"), win(2, "Budget", "EXCEL.EXE"), win(3, "apeiron - main.rs", "Code.exe")];
+        assert_eq!(rank("ex", &wins), vec![2]);
+        assert!(rank(".exe", &wins).is_empty());
+        assert_eq!(rank("code apeiron", &wins), vec![3]);
+        assert!(rank("code inbox", &wins).is_empty());
+    }
 
     fn win(id: isize, title: &str, exe: &str) -> WinInfo {
         WinInfo { id, title: title.into(), exe: exe.into(), x: 0.0, y: 0.0, w: 100.0, h: 100.0, focused: false }

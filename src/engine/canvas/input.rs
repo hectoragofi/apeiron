@@ -293,17 +293,14 @@ impl Canvas {
     }
 
     /// A tap of `k` fingers. Four only count when they're ours: under the
-    /// canvas scheme a four-finger tap opens the overview, and again steps
-    /// back into the window it came from, unless it's set to something else.
+    /// canvas scheme a four-finger tap opens the overview by default, and
+    /// again steps back into the window it came from.
     fn tapped(&mut self, k: usize) {
         let cfg = self.cfg();
         let canvas = cfg.gesture_style == GestureStyle::Canvas;
         let action = match k {
             3 => cfg.three_tap,
-            4.. if canvas && self.touch.ours => match cfg.four_tap {
-                GestureAction::Nothing => GestureAction::ToggleOverview,
-                a => a,
-            },
+            4.. if canvas && self.touch.ours => cfg.four_tap,
             4.. if !canvas && self.swipe4.is_some() => cfg.four_tap,
             _ => return,
         };
@@ -549,6 +546,15 @@ impl Canvas {
         }
         if let (Some(id), Some(at)) = (d.target, d.tab_drop) {
             self.make_tabs(&[at, id], id, at);
+        }
+        // It was drawn on top while dragged: the real ones go in front too,
+        // or they'd drop behind what they were put on when landing.
+        if d.moved >= 4.0 && d.target.is_some() && self.overview {
+            if let Some(overlay) = self.displays.first().map(|o| o.overlay) {
+                for w in self.wins.iter().rev().filter(|w| d.group.contains(&w.id())) {
+                    wins::raise_under(w.hwnd, overlay);
+                }
+            }
         }
         let onto_grid = self.grid_moves(&d);
         // Outside the overview nothing else would ever settle the canvas. A

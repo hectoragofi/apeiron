@@ -102,6 +102,12 @@ pub(crate) struct WindowInvalidator {
     inner: Rc<RefCell<WindowInvalidatorInner>>,
 }
 
+/// Apeiron patch: see `platform::windows::frame_demand`.
+fn want_frames_after_change() {
+    #[cfg(target_os = "windows")]
+    crate::platform::frame_demand::request(crate::platform::frame_demand::AFTER_CHANGE);
+}
+
 impl WindowInvalidator {
     pub fn new() -> Self {
         WindowInvalidator {
@@ -118,6 +124,7 @@ impl WindowInvalidator {
         inner.dirty_views.insert(entity);
         if inner.draw_phase == DrawPhase::None {
             inner.dirty = true;
+            want_frames_after_change();
             cx.push_effect(Effect::Notify { emitter: entity });
             true
         } else {
@@ -130,7 +137,10 @@ impl WindowInvalidator {
     }
 
     pub fn set_dirty(&self, dirty: bool) {
-        self.inner.borrow_mut().dirty = dirty
+        self.inner.borrow_mut().dirty = dirty;
+        if dirty {
+            want_frames_after_change();
+        }
     }
 
     pub fn set_phase(&self, phase: DrawPhase) {
@@ -1643,6 +1653,7 @@ impl Window {
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+        want_frames_after_change();
     }
 
     /// Schedule a frame to be drawn on the next animation frame.
@@ -3580,6 +3591,9 @@ impl Window {
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         self.last_input_timestamp.set(Instant::now());
+        // Apeiron patch: see `platform::windows::frame_demand`.
+        #[cfg(target_os = "windows")]
+        crate::platform::frame_demand::request(crate::platform::frame_demand::AFTER_INPUT);
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.

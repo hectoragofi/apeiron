@@ -55,9 +55,6 @@ fn main() {
 
     safety::start_log();
     safety::install();
-    if update::apply_pending() {
-        return;
-    }
 
     // Held for the life of the process. A restart into an update starts
     // while the old process is still on its way out, so it waits for it.
@@ -80,6 +77,12 @@ fn main() {
         tries += 1;
         std::thread::sleep(std::time::Duration::from_millis(200));
     };
+    // Only the one instance touches the files from here on.
+    safety::rotate_log();
+    // A waiting update starts in this one's place, once this has gone.
+    if update::apply_pending() {
+        return;
+    }
     if safety::legacy_running() {
         log!("infinite-canvas (the old name of this app) is running; quit it first");
         return;

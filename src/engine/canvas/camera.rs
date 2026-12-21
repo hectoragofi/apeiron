@@ -406,7 +406,7 @@ impl Canvas {
             }
             return;
         }
-        let t = (a.start.elapsed().as_secs_f64() / ANIM_SECS).min(1.0);
+        let t = if crate::ui::motion::reduced() { 1.0 } else { (a.start.elapsed().as_secs_f64() / ANIM_SECS).min(1.0) };
         let e = 1.0 - (1.0 - t).powi(3);
         let lerp = |a: f64, b: f64| a + (b - a) * e;
         self.cam_x = lerp(a.from.0, a.to.0);

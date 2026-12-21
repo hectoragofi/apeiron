@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -110,7 +111,11 @@ fn label(
         );
     }
     let mut row = div().absolute().left(b.origin.x).top(top).w(b.size.width).h(px(LABEL_H)).flex().gap(px(4.)).child(pill);
-    if width >= TEXT_MIN_W {
+    // The thumbnails are drawn over all this, but clicks don't know: an x
+    // that's under another window isn't there.
+    let x = Bounds::new(point(b.origin.x + b.size.width - px(LABEL_H), top), size(px(LABEL_H), px(LABEL_H)));
+    let hidden = snap.windows.iter().any(|o| o.id != w.id && win_bounds(snap, o, mon, scale).intersects(&x));
+    if width >= TEXT_MIN_W && !hidden {
         row = row.child(div().flex_1()).child(close_button(w.id, engine));
     }
     let to = if dim { DIMMED } else { 1. };
@@ -541,6 +546,33 @@ pub fn tabs(snap: &Snapshot, engine: &EngineHandle, mon: Monitor, scale: f32) ->
     out
 }
 
+/// Where window thumbnails cover the overlay, screen pixels. They're drawn
+/// over the tab bars there, but a click on one would still reach the bar.
+#[derive(Clone)]
+struct Covers {
+    rects: Rc<Vec<(f64, f64, f64, f64)>>,
+    scale: f32,
+    origin: (f64, f64),
+}
+
+impl Covers {
+    fn new(snap: &Snapshot, scale: f32, origin: (f64, f64)) -> Covers {
+        let on_screen = |w: &WinInfo| {
+            let (x, y) = ((w.x - snap.cam_x) * snap.zoom, (w.y - snap.cam_y) * snap.zoom);
+            (x, y, x + w.w * snap.zoom, y + w.h * snap.zoom)
+        };
+        let rects = if snap.overlay_visible { snap.windows.iter().map(on_screen).collect() } else { Vec::new() };
+        Covers { rects: Rc::new(rects), scale, origin }
+    }
+
+    /// The press at `p` landed on a window, not on what's under it.
+    fn hides(&self, p: Point<Pixels>) -> bool {
+        let x = f32::from(p.x) as f64 * self.scale as f64 + self.origin.0;
+        let y = f32::from(p.y) as f64 * self.scale as f64 + self.origin.1;
+        self.rects.iter().any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b)
+    }
+}
+
 /// A tab group's identity for element ids: its first window.
 pub fn group_key(group: &crate::shared::TabsSnap) -> u64 {
     group.tabs.iter().map(|t| t.id).min().unwrap_or(0) as u64
@@ -615,6 +647,7 @@ pub fn strip_bar(
     origin: (f64, f64),
 ) -> Div {
     let c = bar_colors();
+    let covers = Covers::new(snap, scale, origin);
     let dragged = snap.tab_drag.as_ref().map(|d| d.id);
     let n = group.tabs.len().max(1);
     let tw = tab_width(width, n);
@@ -639,7 +672,7 @@ pub fn strip_bar(
     for (id, show) in [(on, true), (left, false)] {
         let Some((id, k)) = id.filter(|&id| !shown(id)).and_then(|id| Some((id, slot(id)?))) else { continue };
         let fill = c.hover;
-        let anim = Animation::new(FAST).with_easing(ease_out_quint());
+        let anim = motion::timed(FAST).with_easing(ease_out_quint());
         let key = ("tabhover", motion::key(id, count * 2 + show as u64));
         bar = bar.child(slot_shape(k as f32 * tw, tw).with_animation(key, anim, move |el, t| {
             let mut f = fill;
@@ -653,7 +686,7 @@ pub fn strip_bar(
         let (from, moves) = segment_move(key, at);
         let shape = slot_shape(at as f32 * tw, tw).bg(c.seg);
         let id = ("segment", motion::key(key as isize, moves));
-        bar = bar.child(shape.with_animation(id, Animation::new(STRETCH), move |el, t| {
+        bar = bar.child(shape.with_animation(id, motion::timed(STRETCH), move |el, t| {
             let ease = |t: f32| 1. - (1. - t).powi(3);
             let (lead, trail) = (ease((t / LEAD).min(1.)), ease(t));
             let (a, b) = (from as f32 * tw, at as f32 * tw);
@@ -669,9 +702,9 @@ pub fn strip_bar(
     let mut row = div().absolute().inset_0().flex().items_center();
     for t in &group.tabs {
         let faded = dragged == Some(t.id);
-        row = row.child(tab(t, shown(t.id), text, faded, tw, engine, scale, origin, c));
+        row = row.child(tab(t, shown(t.id), text, faded, tw, engine, scale, origin, c, covers.clone()));
     }
-    bar.child(row.child(plus(group.active, engine, c)))
+    bar.child(row.child(plus(group.active, engine, c, covers)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -685,6 +718,7 @@ fn tab(
     scale: f32,
     origin: (f64, f64),
     c: BarColors,
+    covers: Covers,
 ) -> AnyElement {
     let (press, menu) = (engine.clone(), engine.clone());
     let id = w.id;
@@ -699,7 +733,8 @@ fn tab(
         .items_center()
         .justify_center()
         .child(div().group_hover(group.clone(), |s| s.opacity(0.)).child(app_icon(w, 14.0)))
-        .child(tab_close(id, group.clone(), engine, c));
+        .child(tab_close(id, group.clone(), engine, c, covers.clone()));
+    let covers_menu = covers.clone();
     let mut el = div()
         .id(("tab", id as u64))
         .group(group)
@@ -711,11 +746,17 @@ fn tab(
         .gap(px(7.))
         .px(px(if text { 12. } else { 0. }))
         .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+            if covers.hides(ev.position) {
+                return;
+            }
             cx.stop_propagation();
             let (x, y) = (f32::from(ev.position.x) * scale, f32::from(ev.position.y) * scale);
             press.send(Command::TabPress { id, x: x as f64 + origin.0, y: y as f64 + origin.1 });
         })
         .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+            if covers_menu.hides(ev.position) {
+                return;
+            }
             cx.stop_propagation();
             let (x, y) = (f32::from(ev.position.x) * scale, f32::from(ev.position.y) * scale);
             menu.send(Command::TabMenu { id, x: x as f64 + origin.0, y: y as f64 + origin.1 });
@@ -753,7 +794,7 @@ fn tab(
 
 /// The close button: over the tab's icon, shown while the pointer is on
 /// the tab, as Safari does.
-fn tab_close(id: isize, group: SharedString, engine: &EngineHandle, c: BarColors) -> AnyElement {
+fn tab_close(id: isize, group: SharedString, engine: &EngineHandle, c: BarColors, covers: Covers) -> AnyElement {
     let engine = engine.clone();
     let mut dim = c.text;
     dim.a *= 0.75;
@@ -771,7 +812,10 @@ fn tab_close(id: isize, group: SharedString, engine: &EngineHandle, c: BarColors
         .group_hover(group, |s| s.opacity(1.))
         .hover(move |s| s.bg(c.close_hover).text_color(c.text))
         .child("✕")
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+            if covers.hides(ev.position) {
+                return;
+            }
             cx.stop_propagation();
             engine.send(Command::CloseWindow(id));
         })
@@ -779,7 +823,7 @@ fn tab_close(id: isize, group: SharedString, engine: &EngineHandle, c: BarColors
 }
 
 /// The + at the end of the bar: a new tab, picked from the search.
-fn plus(active: isize, engine: &EngineHandle, c: BarColors) -> AnyElement {
+fn plus(active: isize, engine: &EngineHandle, c: BarColors, covers: Covers) -> AnyElement {
     let engine = engine.clone();
     let mut dim = c.text;
     dim.a *= DIM_LABEL;
@@ -795,7 +839,10 @@ fn plus(active: isize, engine: &EngineHandle, c: BarColors) -> AnyElement {
         .text_color(dim)
         .hover(move |s| s.text_color(c.text))
         .child("+")
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+            if covers.hides(ev.position) {
+                return;
+            }
             cx.stop_propagation();
             engine.send(Command::AddTab(active));
         })
@@ -837,7 +884,7 @@ pub fn tab_drop(snap: &Snapshot, mon: Monitor, scale: f32) -> Vec<AnyElement> {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::color(theme::TEXT))
                 .child("Add as tab")
-                .with_animation(("addtab", w.id as u64), Animation::new(NORMAL).with_easing(ease_out_quint()), {
+                .with_animation(("addtab", w.id as u64), motion::timed(NORMAL).with_easing(ease_out_quint()), {
                     let top = b.origin.y;
                     move |el, t| el.top(top + px(4. * (1. - t))).opacity(t)
                 })

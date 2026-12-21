@@ -56,6 +56,7 @@ impl Canvas {
                     w: w.w,
                     h: w.h,
                     maximized: w.maximized || unsafe { IsZoomed(w.hwnd) }.as_bool(),
+                    normal: w.normal.or_else(|| unsafe { IsZoomed(w.hwnd) }.as_bool().then(|| wins::normal_size(w.hwnd)).flatten()),
                     path: p.path,
                     aumid: p.aumid,
                     args: slots::args_of(&p.cmdline),
@@ -117,6 +118,13 @@ impl Canvas {
                 id_of[j] = Some(ids[k]);
             }
         }
+        // Tabs now that weren't when it was saved: windows of their own again.
+        for (j, id) in id_of.iter().enumerate() {
+            let Some(id) = *id else { continue };
+            if self.tab_group(id).is_some() && !slot.tabs.iter().any(|t| t.members.contains(&slot.windows[j].key)) {
+                self.detach(id, None);
+            }
+        }
         self.restore_slot_tabs(&slot, &id_of);
 
         let mut moves: Vec<WinMove> = Vec::new();
@@ -129,6 +137,7 @@ impl Canvas {
                 }
                 let w = &mut self.wins[i];
                 w.maximized = sw.maximized;
+                w.normal = sw.normal.or(w.normal).filter(|_| sw.maximized);
                 if !zoomed && (w.w, w.h) != (sw.w, sw.h) && sw.w >= 1.0 && sw.h >= 1.0 {
                     (w.w, w.h) = (sw.w, sw.h);
                     resize_window(w);
@@ -320,6 +329,6 @@ fn place_real(h: HWND, sw: &SlotWin, cam: (f64, f64)) {
     }
     if sw.maximized {
         let r = RECT { left: x, top: y, right: x + w, bottom: y + hgt };
-        wins::maximize_at(h, &r, None);
+        wins::maximize_at(h, &r, sw.normal);
     }
 }

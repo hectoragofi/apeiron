@@ -181,6 +181,10 @@ pub struct Settings {
     /// are brought over once on load (see `migrate_gestures`).
     #[serde(default)]
     pub gestures_v2: bool,
+    /// False only in files from when "Nothing" for the four-finger tap still
+    /// opened the overview in the Canvas style (see `migrate_four_tap`).
+    #[serde(default)]
+    pub four_tap_v2: bool,
 }
 
 /// What a custom gesture does.
@@ -253,7 +257,7 @@ impl Default for Settings {
             four_down: GestureAction::Back,
             four_left: GestureAction::NextDesktop,
             four_right: GestureAction::PrevDesktop,
-            four_tap: GestureAction::Nothing,
+            four_tap: GestureAction::ToggleOverview,
             three_tap: GestureAction::Nothing,
             hover_focus: true,
             peek: true,
@@ -329,6 +333,7 @@ impl Default for Settings {
             gesture_style: GestureStyle::Canvas,
             push_aside: false,
             gestures_v2: true,
+            four_tap_v2: true,
         }
     }
 }
@@ -529,6 +534,15 @@ fn migrate(old: &Path, new: &Path) {
     }
 }
 
+/// Writes `text` beside `path` and renames it over, so a crash or a full
+/// disk leaves the old file, never half of one.
+pub fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 fn path() -> PathBuf {
     data_dir().join("settings.json")
 }
@@ -555,7 +569,7 @@ impl Settings {
         // touch different fields (gestures: style and live windows; keys:
         // shortcuts), so neither undoes the other.
         serde_json::from_str::<Settings>(s)
-            .map(|s| s.migrate_gestures().migrate_keys().sanitized())
+            .map(|s| s.migrate_gestures().migrate_four_tap().migrate_keys().sanitized())
             .unwrap_or_default()
     }
 
@@ -567,6 +581,17 @@ impl Settings {
             return self;
         }
         Settings { gestures_v2: true, gesture_style: GestureStyle::Canvas, live_windows: false, ..self }
+    }
+
+    /// "Nothing" used to open the overview all the same in the Canvas style;
+    /// there it's now set to what it did.
+    fn migrate_four_tap(self) -> Settings {
+        if self.four_tap_v2 {
+            return self;
+        }
+        let was = self.four_tap;
+        let quiet = was == GestureAction::Nothing && self.gesture_style == GestureStyle::Canvas;
+        Settings { four_tap_v2: true, four_tap: if quiet { GestureAction::ToggleOverview } else { was }, ..self }
     }
 
     pub fn to_json(&self) -> String {
@@ -682,6 +707,7 @@ mod tests {
             gesture_style: GestureStyle::Classic,
             push_aside: true,
             gestures_v2: true,
+            four_tap_v2: true,
             desktop_on_canvas: false,
             takeover: true,
             // ---- Backgrounds and the How to use page ----
@@ -764,7 +790,7 @@ mod tests {
             !(k.starts_with("key_place_")
                 || k.starts_with("key_layout_")
                 || k.starts_with("bg_")
-                || ["gestures_v2", "keys_version", "gesture_style", "push_aside", "key_pip", "key_settings", "key_manual"]
+                || ["gestures_v2", "four_tap", "four_tap_v2", "keys_version", "gesture_style", "push_aside", "key_pip", "key_settings", "key_manual"]
                     .contains(&k.as_str())
                 || ["desktop_on_canvas", "takeover"].contains(&k.as_str()))
         });
@@ -801,6 +827,16 @@ mod tests {
         // Once migrated, choices stick.
         let now = Settings::from_json(r#"{ "gestures_v2": true, "live_windows": true, "gesture_style": "classic" }"#);
         assert_eq!((now.gesture_style, now.live_windows), (GestureStyle::Classic, true));
+    }
+
+    #[test]
+    fn a_silent_four_finger_tap_keeps_doing_what_it_did() {
+        let tap = |json| Settings::from_json(json).four_tap;
+        assert_eq!(tap(r#"{ "gestures_v2": true, "four_tap": "nothing", "gesture_style": "canvas" }"#), GestureAction::ToggleOverview);
+        assert_eq!(tap(r#"{ "gestures_v2": true, "four_tap": "nothing", "gesture_style": "classic" }"#), GestureAction::Nothing);
+        assert_eq!(tap(r#"{ "gestures_v2": true, "four_tap": "tidy", "gesture_style": "canvas" }"#), GestureAction::Tidy);
+        // Chosen since: nothing means nothing.
+        assert_eq!(tap(r#"{ "gestures_v2": true, "four_tap_v2": true, "four_tap": "nothing", "gesture_style": "canvas" }"#), GestureAction::Nothing);
     }
 
     #[test]

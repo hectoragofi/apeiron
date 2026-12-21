@@ -202,7 +202,7 @@ impl Render for CanvasView {
                     let (x, y) = phys(ev.position, scale, origin);
                     moved.send(Command::MouseMove { x, y });
                 })
-                .on_key_down(move |ev: &KeyDownEvent, _, _| search::on_key(ev, &keys))
+                .on_key_down(move |ev: &KeyDownEvent, _, cx| search::on_key(ev, &keys, cx))
                 .child(release_listener(self.pressed.clone(), self.engine.clone()));
             if settings.show_labels {
                 root = root.children(labels::render(&snap, &settings, &self.engine, mon, scale));

@@ -70,6 +70,10 @@ impl Canvas {
     /// Puts real window `h` at `p` on its monitor.
     fn place_now(&mut self, h: HWND, p: Place) {
         let id = h.0 as isize;
+        // Restoring one waits for it, and a hung app never answers.
+        if wins::is_hung(h) && unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() } {
+            return;
+        }
         let Some(mut work) = work_area(h) else { return };
         // A tab group's bar sits on top of its window; it stays on screen.
         if let Some(g) = self.tab_group(id) {

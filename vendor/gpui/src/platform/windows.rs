@@ -7,6 +7,7 @@ mod directx_renderer;
 mod dispatcher;
 mod display;
 mod events;
+pub(crate) mod frame_demand;
 mod keyboard;
 mod platform;
 mod system_settings;
