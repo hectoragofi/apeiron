@@ -55,6 +55,8 @@ const REVEAL_AFTER: Duration = Duration::from_millis(120);
 const HIDE_AFTER: Duration = Duration::from_millis(300);
 const REVEAL_SLACK: f64 = 14.0;
 const HOVER_TICK: Duration = Duration::from_millis(30);
+/// The same while no bar is tucked away and there is nothing to watch.
+const HOVER_IDLE: Duration = Duration::from_millis(250);
 /// Coming down: fades in while sliding the last few logical px into place,
 /// animated by GPUI inside the bar's own window (the window itself doesn't
 /// move). Going away is immediate.
@@ -142,10 +144,12 @@ pub fn watch_hover(shared: Shared) {
     let spawned = std::thread::Builder::new().name("strip-hover".into()).spawn(move || {
         let mut candidate: Option<(isize, Instant)> = None;
         let mut leaving: Option<Instant> = None;
+        let mut tick = HOVER_IDLE;
         loop {
-            std::thread::sleep(HOVER_TICK);
+            std::thread::sleep(tick);
             let zones = TUCKED.lock().unwrap_or_else(|e| e.into_inner());
             let mut reveal = REVEAL.lock().unwrap_or_else(|e| e.into_inner());
+            tick = if zones.is_empty() { HOVER_IDLE } else { HOVER_TICK };
             if zones.is_empty() {
                 candidate = None;
                 continue;
@@ -237,7 +241,7 @@ impl Render for StripView {
                     .left_0()
                     .top_0()
                     .size_full();
-                let anim = Animation::new(SHOW_IN).with_easing(ease_out_quint());
+                let anim = super::motion::timed(SHOW_IN).with_easing(ease_out_quint());
                 let bar = bar.with_animation(("reveal", super::motion::key(id, n)), anim, |el, t| {
                     el.opacity(t).top(px(-DROP * (1. - t)))
                 });
