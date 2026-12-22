@@ -9,17 +9,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::engine::{keys, mouse, tidy, wins};
 use crate::layout::WinKey;
-use crate::shared::{UiEvent, WinInfo};
+use crate::shared::{Monitor, UiEvent, WinInfo};
 use crate::ui::labels;
 
 use super::{
     screen_size, Canvas, Win, ADOPT_DELAY_MS, ADOPT_MAX_MS, APPEARED_FOR, FOCUS_QUIET, HIDE_DELAY_MS, LAUNCH_GRACE,
     MAX_AWAY, MOVED_DELAY_MS,
     REFRESH_DELAY_MS, REFRESH_MAX_MS, SAVE_DELAY_MS, SCREEN_DELAY_MS, TIMER_HIDE, TIMER_MOVED, TIMER_REFRESH,
-    TIMER_SAVE, TIMER_SCREEN, TIMER_WHEEL,
+    TIMER_SAVE, TIMER_SCREEN, TIMER_WHEEL, TIMER_RESETTLE, RESETTLE_MAX,
 };
 use super::camera::WinMove;
 use super::gesture::Gesture;
+use super::stacking::Flight;
 
 /// How `sync` treats a window when finding it a spot.
 #[derive(Clone, Copy, PartialEq)]
@@ -99,8 +100,15 @@ impl Canvas {
         if self.title_drag.is_some() {
             self.follow_title_drag();
         }
+        // Windows is making room for a change of displays, not the user.
+        if self.settling() {
+            return;
+        }
         let cam = (self.cam_x, self.cam_y);
+        let now = Instant::now();
         for &h in &moved {
+            // What goes along is what lay on it before it moved.
+            let partners = self.with_sheets(self.stuck_with(h.0 as isize));
             // A tabbed window maximized: it fills the screen below its bar.
             if self.tab_window_moved(h) {
                 continue;
@@ -111,29 +119,34 @@ impl Canvas {
                 continue;
             }
             let Some(r) = wins::window_rect(h) else { continue };
-            // Where we put it: our canvas position stands.
-            if w.placed == Some(r) {
+            // Where we put it, or still on its way there: our canvas position
+            // stands.
+            if w.placed == Some(r) || w.flight.covers(&r, now) {
                 continue;
             }
             let (nx, ny) = (cam.0 + r.left as f64, cam.1 + r.top as f64);
             let (nw, nh) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
             // Moved, not resized: whatever is stuck to it comes along.
             let shift = (w.w == nw && w.h == nh).then_some((nx - w.x, ny - w.y));
+            // Its dialogs stayed where they were.
+            for d in &mut w.dialogs {
+                (d.dx, d.dy) = (d.dx - (nx - w.x), d.dy - (ny - w.y));
+            }
             (w.x, w.y, w.w, w.h) = (nx, ny, nw, nh);
             w.placed = Some(r);
             self.dirty = true;
             if let Some((dx, dy)) = shift.filter(|&(dx, dy)| dx != 0.0 || dy != 0.0) {
-                self.drag_partners(h.0 as isize, dx, dy);
+                self.drag_partners(h.0 as isize, &partners, dx, dy);
             }
         }
         self.tabs_moved(&moved);
     }
 
-    /// Moves the windows stuck to `id` by `dx`,`dy` along with it, real
-    /// windows and all (only while idle).
-    fn drag_partners(&mut self, id: isize, dx: f64, dy: f64) {
+    /// Moves `partners` of `id` (the windows stuck to it, its sheets) by
+    /// `dx`,`dy` along with it, real windows and all (only while idle).
+    fn drag_partners(&mut self, id: isize, partners: &[isize], dx: f64, dy: f64) {
         let mut changed = false;
-        for other in self.stuck_with(id) {
+        for &other in partners {
             if other == id {
                 continue;
             }
@@ -260,7 +273,14 @@ impl Canvas {
         self.appeared.push((h.0 as isize, now));
     }
 
-    fn appeared_lately(&self, id: isize) -> bool {
+    /// A top-level window was really shown, not just uncloaked.
+    pub fn window_opened(&mut self, h: HWND) {
+        let now = Instant::now();
+        self.opened.retain(|&(id, t)| id != h.0 as isize && now - t < APPEARED_FOR);
+        self.opened.push((h.0 as isize, now));
+    }
+
+    pub(super) fn appeared_lately(&self, id: isize) -> bool {
         self.appeared.iter().any(|&(a, t)| a == id && t.elapsed() < APPEARED_FOR)
     }
 
@@ -332,9 +352,13 @@ impl Canvas {
         }
         self.close_menu();
         let id = h.0 as isize;
-        let Some(i) = self.index(id) else { return };
+        let Some(i) = self.index(id) else {
+            let switching = self.desktop_moved.is_some_and(|t| t.elapsed() < FOCUS_QUIET);
+            return self.dialog_came_up(h, switching);
+        };
         let prev = self.focused.replace(id);
         self.dirty = true;
+        self.lift_sheets(id);
         // Only a switch to another window counts: the one in use getting
         // focus back (after a pan left it behind, or around a desktop
         // switch) must never drag the camera back to it.
@@ -351,9 +375,59 @@ impl Canvas {
 
     /// The display's size or scale changed (or is changing).
     pub fn screen_changed(&mut self) {
+        self.settling();
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_SCREEN, SCREEN_DELAY_MS, None);
         }
+    }
+
+    /// The displays changed (one plugged in or out, another resolution) and
+    /// windows aren't back at their canvas spots yet. Until they are, moves
+    /// are Windows shoving windows onto what's left of the desktop, not the
+    /// user.
+    fn settling(&mut self) -> bool {
+        if !self.attached || self.paused || self.quitting || !self.cfg().canvas {
+            return false;
+        }
+        if self.resettling.is_none() && !same_screens(&wins::monitor_infos(), &self.known_mons) {
+            log!("the displays changed; holding every window's canvas spot");
+            self.resettling = Some(Instant::now());
+            // Should nothing more come of it. `set_displays` brings it forward.
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_RESETTLE, RESETTLE_MAX.as_millis() as u32, None);
+            }
+        }
+        self.resettling.is_some_and(|t| t.elapsed() < RESETTLE_MAX)
+    }
+
+    /// Windows is done with the new displays: every window back to its
+    /// canvas spot, at the size it has now.
+    pub(super) fn resettle(&mut self) {
+        self.stop_timer(TIMER_RESETTLE);
+        self.known_mons = wins::monitor_infos();
+        if self.resettling.take().is_none() || self.shown || self.quitting || self.paused || !self.cfg().canvas {
+            // On the overlay the next commit places them.
+            return;
+        }
+        for i in 0..self.wins.len() {
+            let h = self.wins[i].hwnd;
+            let Some(r) = wins::window_rect(h).filter(|_| !unsafe { IsIconic(h) }.as_bool()) else { continue };
+            let cam = (self.cam_x, self.cam_y);
+            let w = &mut self.wins[i];
+            (w.w, w.h) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+            w.inset = wins::frame_inset(h, &r);
+            if unsafe { IsZoomed(h) }.as_bool() && wins::reachable(h, &r) {
+                // It fills the display it's on now.
+                (w.x, w.y) = (cam.0 + r.left as f64, cam.1 + r.top as f64);
+                w.placed = Some(r);
+                continue;
+            }
+            self.place_one(i, false);
+        }
+        wins::save_parked(&self.parked);
+        self.dirty = true;
+        let fg = unsafe { GetForegroundWindow() };
+        self.fly_if_unseen(fg.0 as isize);
     }
 
     pub(super) fn apply_screen(&mut self) {
@@ -419,7 +493,8 @@ impl Canvas {
     /// it isn't mistaken for a move by the user. Returns how many moved.
     pub(super) fn bring_in_reach(&mut self, wait: bool) -> usize {
         let mut n = 0;
-        for w in &mut self.wins {
+        let mut moved = Vec::new();
+        for (i, w) in self.wins.iter_mut().enumerate() {
             let Some(r) = w.placed.or_else(|| wins::window_rect(w.hwnd)) else { continue };
             if wins::reachable(w.hwnd, &r) {
                 continue;
@@ -433,7 +508,11 @@ impl Canvas {
             }
             let (x, y) = wins::send_home(w.hwnd, n, wait && !wins::is_hung(w.hwnd));
             w.placed = Some(RECT { left: x, top: y, right: x + w.w as i32, bottom: y + w.h as i32 });
+            moved.push((i, x, y));
             n += 1;
+        }
+        for (i, x, y) in moved {
+            self.carry_dialogs(i, x, y);
         }
         n
     }
@@ -536,7 +615,9 @@ impl Canvas {
             if seen[i] {
                 continue;
             }
-            let members: Vec<usize> = self.stuck_with(self.wins[i].id()).iter().filter_map(|&id| self.index(id)).collect();
+            let root = self.sheet_root(self.wins[i].id());
+            let members: Vec<usize> =
+                self.with_sheets(self.stuck_with(root)).iter().filter_map(|&id| self.index(id)).filter(|&m| !seen[m]).collect();
             for &m in &members {
                 seen[m] = true;
             }
@@ -675,6 +756,40 @@ impl Canvas {
         self.show_new(i, Some(from));
     }
 
+    /// While idle: a window that has just opened out of reach (apps like to
+    /// reopen where they last were, which may have been parked off screen)
+    /// comes to where the user is, or onto its app's window. A small one
+    /// that opened on its app's window stays with it from here on.
+    pub(super) fn bring_arrivals_in(&mut self) {
+        let switching = self.desktop_moved.is_some_and(|t| t.elapsed() < FOCUS_QUIET);
+        if !self.cfg().canvas || self.paused || self.shown || switching {
+            return;
+        }
+        let mut changed = false;
+        for id in self.arrived.clone() {
+            let opened = self.opened.iter().any(|&(o, t)| o == id && t.elapsed() < APPEARED_FOR);
+            let Some(i) = self.index(id).filter(|_| opened) else { continue };
+            let h = self.wins[i].hwnd;
+            let Some(r) = wins::window_rect(h) else { continue };
+            if let Some((on, _)) = self.sheet_owner(h, &r) {
+                self.add_sheet(id, on);
+                self.lift_sheets(on);
+            }
+            if wins::reachable(h, &r) || unsafe { IsZoomed(h) }.as_bool() || self.sheet_on(id).is_some() {
+                continue;
+            }
+            log!("a window opened out of reach; bringing it into view");
+            let w = &self.wins[i];
+            let (x, y) = self.centre_on((0.0, 0.0, w.w, w.h));
+            (self.wins[i].x, self.wins[i].y) = ((self.cam_x - x).round(), (self.cam_y - y).round());
+            changed |= self.place_one(i, false);
+        }
+        if changed {
+            wins::save_parked(&self.parked);
+        }
+        self.fly_if_unseen(unsafe { GetForegroundWindow() }.0 as isize);
+    }
+
     /// While moving: windows that closed leave the canvas, and windows that
     /// opened join it: back from minimized at their old spot, new ones in
     /// the next free spot in the layout (or, with that off, the middle of
@@ -698,9 +813,15 @@ impl Canvas {
             // Back from minimized or hidden: its old spot. Otherwise the
             // middle of the view.
             let back = self.away.iter().position(|o| o.hwnd == h).map(|k| self.away.remove(k));
-            let (x, y) = match &back {
-                Some(o) => (o.x, o.y),
-                None => {
+            let sheet = if back.is_none() { self.sheet_owner(h, &r) } else { None };
+            let under = sheet.and_then(|(on, at)| Some((self.index(on)?, at)));
+            let (x, y) = match (&back, under) {
+                (Some(o), _) => (o.x, o.y),
+                // On its app's window, just as it opened.
+                (None, Some((k, at))) => {
+                    (self.wins[k].x + (r.left - at.left) as f64, self.wins[k].y + (r.top - at.top) as f64)
+                }
+                (None, None) => {
                     let (mx, my, mw, mh) = self.active_monitor().1.rect();
                     (self.cam_x + (mx + (mw - w) / 2.0) / self.zoom, self.cam_y + (my + (mh - hgt) / 2.0) / self.zoom)
                 }
@@ -715,20 +836,43 @@ impl Canvas {
                 w,
                 h: hgt,
                 placed: None,
+                flight: Flight::default(),
+                dialogs: Vec::new(),
                 thumbs: Vec::new(),
                 inset: wins::frame_inset(h, &r),
                 asked: None,
                 maximized: back.as_ref().is_some_and(|o| o.maximized && (o.w, o.h) == (w, hgt)),
                 normal: back.as_ref().and_then(|o| o.normal),
             };
-            self.wins.insert(0, win);
-            if back.is_none() && place_new {
-                (self.wins[0].x, self.wins[0].y) = self.slot_for(0);
+            // Where it really is in the order: one that opened behind the
+            // others stays there.
+            let at = self.depth_of(h).min(under.map_or(usize::MAX, |u| u.0));
+            self.wins.insert(at, win);
+            if let Some((on, _)) = sheet {
+                self.add_sheet(h.0 as isize, on);
+            } else if back.is_none() && place_new {
+                (self.wins[at].x, self.wins[at].y) = self.slot_for(at);
                 fresh = true;
             }
-            self.register(0);
+            self.register_from(at);
             changed = true;
             opened.push(h.0 as isize);
+        }
+        // A dialog that has come up is drawn on its window; one that blocks
+        // it wants an answer, so go there.
+        let asking = self.find_dialogs();
+        for &id in &asking {
+            if let Some(i) = self.index(id) {
+                self.register_from(i);
+            }
+        }
+        if !asking.is_empty() {
+            self.update_view();
+            let busy = self.drag.is_some() || self.gesture.engaged || self.search.is_some() || self.hiding;
+            let blocked = asking.iter().find(|&&id| !wins::is_enabled(HWND(id as *mut _))).and_then(|&id| self.index(id));
+            if let Some(i) = blocked.filter(|_| self.overview && !busy) {
+                self.focus(i);
+            }
         }
         if !changed {
             return;
@@ -792,6 +936,8 @@ impl Canvas {
         self.release_thumbnails();
         let cfg = self.cfg();
         let startup = live && !self.restored;
+        let settling = !startup && self.settling();
+        let now = Instant::now();
         let mut next: Vec<Win> = Vec::new();
         let mut kinds = Vec::new();
         let mut returned: Vec<isize> = Vec::new();
@@ -823,7 +969,9 @@ impl Canvas {
                 arrived.push(h.0 as isize);
             }
             let (x, y, placed) = match (known, back) {
-                (Some(o), _) if o.placed == Some(r) => (o.x, o.y, o.placed),
+                (Some(o), _) if o.placed == Some(r) || o.flight.covers(&r, now) => (o.x, o.y, o.placed),
+                // Moved by the displays changing; it goes back.
+                (Some(o), _) if settling && !maximized => (o.x, o.y, None),
                 // Its old spot; the real window is moved there below (or
                 // on the next commit).
                 (None, Some(o)) => (o.x, o.y, None),
@@ -855,6 +1003,8 @@ impl Canvas {
                 w,
                 h: hgt,
                 placed,
+                flight: Flight::default(),
+                dialogs: Vec::new(),
                 thumbs: Vec::new(),
                 inset,
                 asked: None,
@@ -903,13 +1053,24 @@ impl Canvas {
         // that is higher in the real z-order (one last worked live in the
         // overview, say), and zooming out would bring that overlap into view
         // with the neighbour suddenly behind.
-        let next = seen_first(next, &seen);
-        let old = std::mem::take(&mut self.wins);
+        let mut next = seen_first(next, &seen);
+        let mut old = std::mem::take(&mut self.wins);
+        for n in &mut next {
+            let Some(o) = old.iter_mut().find(|o| o.hwnd == n.hwnd) else { continue };
+            n.flight = std::mem::take(&mut o.flight);
+            n.dialogs = std::mem::take(&mut o.dialogs);
+            // One the user moved left its dialogs where they were.
+            for d in &mut n.dialogs {
+                (d.dx, d.dy) = (d.dx - (n.x - o.x), d.dy - (n.y - o.y));
+            }
+        }
         let gone: Vec<Win> = old.into_iter().filter(|o| !next.iter().any(|n| n.hwnd == o.hwnd)).collect();
         self.wins = next;
         self.stash(gone);
         self.prune_away();
         self.prune_tabs();
+        self.prune_sheets();
+        self.find_dialogs();
         if !live {
             self.arrived = arrived;
         }
@@ -927,6 +1088,9 @@ impl Canvas {
         }
         let fg = unsafe { GetForegroundWindow() }.0 as isize;
         self.focused = self.wins.iter().find(|w| w.id() == fg).map(Win::id);
+        if let Some(id) = self.focused.filter(|_| !live) {
+            self.lift_sheets(id);
+        }
         self.dirty = true;
     }
 
@@ -966,9 +1130,13 @@ impl Canvas {
             let _ = SetWindowPos(w.hwnd, None, x, y, 0, 0, flags);
         }
         let r = RECT { left: x, top: y, right: x + w.w as i32, bottom: y + w.h as i32 };
+        if let Some(from) = w.placed.filter(|&from| from != r) {
+            w.flight.leaves(from, Instant::now());
+        }
         w.placed = Some(r);
-        let id = w.id();
-        if wins::reachable(w.hwnd, &r) { self.parked.remove(&id) } else { self.parked.insert(id) }
+        let (id, h) = (w.id(), w.hwnd);
+        self.carry_dialogs(i, x, y);
+        if wins::reachable(h, &r) { self.parked.remove(&id) } else { self.parked.insert(id) }
     }
 
     /// Screen rect of window `i` at zoom 1 with the current camera.
@@ -985,7 +1153,9 @@ impl Canvas {
     fn landing_maximized(&self) -> Option<isize> {
         let want = self.pending_focus.map(|h| h.0 as isize);
         (0..self.wins.len())
-            .filter(|&i| self.wins[i].maximized && want.is_none_or(|id| id == self.wins[i].id()))
+            .filter(|&i| self.wins[i].maximized)
+            // Or the one lying on it.
+            .filter(|&i| want.is_none_or(|id| id == self.wins[i].id() || id == self.wins[self.front_of(i)].id()))
             .find(|&i| wins::filled_monitor(&self.screen_rect_at_one(i)).is_some())
             .map(|i| self.wins[i].id())
     }
@@ -1047,8 +1217,18 @@ impl Canvas {
             self.pending_focus = Some(h);
             self.focused = Some(h.0 as isize);
         }
+        if let Some(h) = self.pending_focus {
+            self.to_front(h.0 as isize);
+        }
         let max = self.landing_maximized();
         self.place_windows_but(false, max);
+        // Out of sight under the overlay: the keyboard to where it's going,
+        // then every window into the order the canvas shows.
+        if let Some(h) = self.pending_focus.filter(|&h| !wins::has_focus(h)) {
+            wins::activate(h);
+        }
+        self.restacks = 0;
+        self.restack();
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_HIDE, HIDE_DELAY_MS, None);
             SetTimer(Some(self.hwnd), TIMER_SAVE, SAVE_DELAY_MS, None);
@@ -1154,6 +1334,12 @@ fn seen_first<T>(v: Vec<T>, seen: &[bool]) -> Vec<T> {
     }
     front.extend(back);
     front
+}
+
+/// The same displays in the same places. Work areas don't count: a taskbar
+/// that comes or goes moves nothing on the canvas.
+fn same_screens(a: &[Monitor], b: &[Monitor]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a.x, a.y, a.w, a.h, a.scale) == (b.x, b.y, b.w, b.h, b.scale))
 }
 
 /// Overlap beyond a few pixels of shadow/border.

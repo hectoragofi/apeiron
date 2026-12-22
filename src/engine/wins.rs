@@ -183,6 +183,68 @@ pub fn raise_under(h: HWND, overlay: HWND) {
     }
 }
 
+/// Puts `h` right behind `above` (an ordinary window, not a topmost one)
+/// without activating it. The app does it when it gets round to it.
+pub fn put_under(h: HWND, above: HWND) {
+    unsafe {
+        let _ = SetWindowPos(h, Some(above), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+}
+
+/// Every top-level window, topmost first.
+pub fn z_order() -> Vec<HWND> {
+    top_level()
+}
+
+pub fn is_topmost(h: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+/// The process `h` belongs to.
+pub fn process_of(h: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid
+}
+
+/// The windows owning `h`, nearest first.
+pub fn owners(h: HWND) -> Vec<HWND> {
+    let mut out: Vec<HWND> = Vec::new();
+    let mut at = h;
+    while let Ok(o) = unsafe { GetWindow(at, GW_OWNER) } {
+        if o.is_invalid() || out.contains(&o) {
+            break;
+        }
+        out.push(o);
+        at = o;
+    }
+    out
+}
+
+/// A window on screen that another one owns: a dialog, a panel. Not the
+/// click-through ones apps draw shadows and glows with.
+pub fn is_dialog(h: HWND) -> bool {
+    unsafe {
+        IsWindowVisible(h).as_bool()
+            && !IsIconic(h).as_bool()
+            && GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid())
+            && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 == 0
+            && !is_cloaked(h)
+            && !is_ours(h)
+    }
+}
+
+/// Whether `h` takes input: not blocked by a dialog.
+pub fn is_enabled(h: HWND) -> bool {
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h) }.as_bool()
+}
+
+/// Whether the keyboard is with `h` or one of its dialogs.
+pub fn has_focus(h: HWND) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    fg == h || owners(fg).contains(&h)
+}
+
 /// The app has stopped answering messages; anything synchronous would hang.
 pub fn is_hung(h: HWND) -> bool {
     unsafe { IsHungAppWindow(h).as_bool() }
@@ -409,6 +471,10 @@ pub fn send_keys(mods: &[windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KE
 pub fn activate(h: HWND) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     unsafe {
+        // Blocked by a dialog: that's what has to be answered.
+        let last = GetLastActivePopup(h);
+        let blocked = !is_enabled(h) && last != h && IsWindowVisible(last).as_bool();
+        let h = if blocked { last } else { h };
         if SetForegroundWindow(h).as_bool() {
             return;
         }

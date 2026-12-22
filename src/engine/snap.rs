@@ -11,7 +11,7 @@ pub const CLUSTER_GAP: f64 = 120.0;
 /// (as the tangent: about 35°).
 const CONE: f64 = 0.7;
 
-fn area(r: Rect) -> f64 {
+pub fn area(r: Rect) -> f64 {
     r.2.max(0.0) * r.3.max(0.0)
 }
 
@@ -25,7 +25,7 @@ fn union(a: Rect, b: Rect) -> Rect {
     (l, t, r - l, b - t)
 }
 
-fn overlap(a: Rect, b: Rect) -> f64 {
+pub fn overlap(a: Rect, b: Rect) -> f64 {
     let w = (a.0 + a.2).min(b.0 + b.2) - a.0.max(b.0);
     let h = (a.1 + a.3).min(b.1 + b.3) - a.1.max(b.1);
     w.max(0.0) * h.max(0.0)

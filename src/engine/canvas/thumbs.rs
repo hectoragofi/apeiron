@@ -14,6 +14,7 @@ use crate::ui::search;
 /// Opacity of a window being dropped into another's tabs.
 const GHOST: u8 = 110;
 
+use super::stacking::Dialog;
 use super::{cursor, Canvas, Win, DIMMED, RELEASE_DELAY_MS, TIMER_HIDE, TIMER_REFRESH, TIMER_RELEASE};
 
 /// What a thumbnail was last told, so unchanged ones aren't sent to DWM again.
@@ -62,8 +63,17 @@ impl Canvas {
         self.arm_peek();
         self.dirty = true;
         if let Some(h) = self.pending_focus.take() {
-            wins::activate(h);
+            // The landing handed it the keyboard already, unless refused.
+            if !wins::has_focus(h) {
+                wins::activate(h);
+            }
             self.focused = Some(h.0 as isize);
+            self.lift_sheets(h.0 as isize);
+        }
+        // Tab bars sit right above their windows, which may have changed
+        // places.
+        if !self.tabs.is_empty() {
+            self.shared.emit(crate::shared::UiEvent::TabsMoved);
         }
         self.place_pending();
     }
@@ -120,22 +130,31 @@ impl Canvas {
     /// every existing one.
     pub(super) fn register(&mut self, i: usize) {
         let w = &mut self.wins[i];
-        w.thumbs.clear();
-        for d in &self.displays {
-            let thumb = unsafe { DwmRegisterThumbnail(d.overlay, w.hwnd) }.unwrap_or(0);
-            if thumb != 0 {
-                w.thumbs.push((d.overlay, thumb, None));
+        // Its dialogs go on top of it, the front one last.
+        let dialogs = w.dialogs.iter_mut().rev().map(|d| (d.hwnd, &mut d.thumbs));
+        for (h, thumbs) in std::iter::once((w.hwnd, &mut w.thumbs)).chain(dialogs) {
+            drop_thumbs(thumbs);
+            for d in &self.displays {
+                let thumb = unsafe { DwmRegisterThumbnail(d.overlay, h) }.unwrap_or(0);
+                if thumb != 0 {
+                    thumbs.push((d.overlay, thumb, None));
+                }
             }
         }
     }
 
+    /// Draws window `i` afresh with everything in front of it, so it (and
+    /// any new dialog) keeps its place in the stack.
+    pub(super) fn register_from(&mut self, i: usize) {
+        for k in (0..=i).rev() {
+            self.register(k);
+        }
+    }
+
     pub(super) fn unregister(w: &mut Win) {
-        for (_, thumb, _) in w.thumbs.drain(..) {
-            if thumb != 0 {
-                unsafe {
-                    let _ = DwmUnregisterThumbnail(thumb);
-                }
-            }
+        drop_thumbs(&mut w.thumbs);
+        for d in &mut w.dialogs {
+            drop_thumbs(&mut d.thumbs);
         }
     }
 
@@ -207,54 +226,10 @@ impl Canvas {
             let full = screen_rect(w, cam);
             let dim = matching.is_some_and(|m| !m.contains(&w.id()));
             let opacity = if ghosts.contains(&w.id()) { GHOST } else if dim { DIMMED } else { 255 };
-            for o in &overlays {
-                let Some((_, thumb, shown)) = w.thumbs.iter_mut().find(|(h, _, _)| *h == o.hwnd) else {
-                    continue;
-                };
-                if *thumb == 0 {
-                    continue;
-                }
-                let (ox, oy) = o.offset;
-                let (mx, my) = (o.mon.x, o.mon.y);
-                let local_full = RECT {
-                    left: full.left - mx,
-                    top: full.top - my,
-                    right: full.right - mx,
-                    bottom: full.bottom - my,
-                };
-                let mut r = local_full;
-                if let Some((pl, _, pr, pb)) = o.panel {
-                    let pb = pb.ceil() as i32;
-                    if r.top < pb && (r.left as f64) < pr && (r.right as f64) > pl {
-                        r.top = pb;
-                    }
-                }
-                let visible =
-                    r.right > r.left.max(0) && r.bottom > r.top.max(0) && r.left < o.mon.w && r.top < o.mon.h;
-                let source = source_rect(r, local_full, w.w, w.h);
-                let dest = RECT { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy };
-                let next = Thumb { dest, source, opacity, visible };
-                // Off-screen thumbnails that stay off-screen need nothing at all.
-                let same = shown.is_some_and(|s| s == next || (!s.visible && !visible));
-                if same {
-                    continue;
-                }
-                *shown = Some(next);
-                let props = DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: DWM_TNP_RECTDESTINATION
-                        | DWM_TNP_RECTSOURCE
-                        | DWM_TNP_VISIBLE
-                        | DWM_TNP_OPACITY
-                        | DWM_TNP_SOURCECLIENTAREAONLY,
-                    rcDestination: dest,
-                    rcSource: source,
-                    opacity: next.opacity,
-                    fVisible: visible.into(),
-                    fSourceClientAreaOnly: false.into(),
-                };
-                unsafe {
-                    let _ = DwmUpdateThumbnailProperties(*thumb, &props);
-                }
+            send_view(&overlays, &mut w.thumbs, full, (w.w, w.h), opacity);
+            let spots: Vec<RECT> = w.dialogs.iter().map(|d| dialog_screen_rect(w, d, cam)).collect();
+            for (d, r) in w.dialogs.iter_mut().zip(spots) {
+                send_view(&overlays, &mut d.thumbs, r, (d.w, d.h), opacity);
             }
         }
     }
@@ -264,6 +239,82 @@ impl Canvas {
         self.stop_timer(TIMER_HIDE);
         self.dirty |= self.hiding;
         self.hiding = false;
+    }
+}
+
+/// Tells DWM where a window (or dialog) `size` big that fills `full` on
+/// screen shows on each overlay.
+fn send_view(overlays: &[Overlay], thumbs: &mut [(HWND, isize, Option<Thumb>)], full: RECT, size: (f64, f64), opacity: u8) {
+    for o in overlays {
+        let Some((_, thumb, shown)) = thumbs.iter_mut().find(|(h, _, _)| *h == o.hwnd) else {
+            continue;
+        };
+        if *thumb == 0 {
+            continue;
+        }
+        let (ox, oy) = o.offset;
+        let (mx, my) = (o.mon.x, o.mon.y);
+        let local_full = RECT {
+            left: full.left - mx,
+            top: full.top - my,
+            right: full.right - mx,
+            bottom: full.bottom - my,
+        };
+        let mut r = local_full;
+        if let Some((pl, _, pr, pb)) = o.panel {
+            let pb = pb.ceil() as i32;
+            if r.top < pb && (r.left as f64) < pr && (r.right as f64) > pl {
+                r.top = pb;
+            }
+        }
+        let visible =
+            r.right > r.left.max(0) && r.bottom > r.top.max(0) && r.left < o.mon.w && r.top < o.mon.h;
+        let source = source_rect(r, local_full, size.0, size.1);
+        let dest = RECT { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy };
+        let next = Thumb { dest, source, opacity, visible };
+        // Off-screen thumbnails that stay off-screen need nothing at all.
+        let same = shown.is_some_and(|s| s == next || (!s.visible && !visible));
+        if same {
+            continue;
+        }
+        *shown = Some(next);
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION
+                | DWM_TNP_RECTSOURCE
+                | DWM_TNP_VISIBLE
+                | DWM_TNP_OPACITY
+                | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: dest,
+            rcSource: source,
+            opacity: next.opacity,
+            fVisible: visible.into(),
+            fSourceClientAreaOnly: false.into(),
+        };
+        unsafe {
+            let _ = DwmUpdateThumbnailProperties(*thumb, &props);
+        }
+    }
+}
+
+/// Lets go of a window's thumbnails.
+pub(super) fn drop_thumbs(thumbs: &mut Vec<(HWND, isize, Option<Thumb>)>) {
+    for (_, thumb, _) in thumbs.drain(..) {
+        if thumb != 0 {
+            unsafe {
+                let _ = DwmUnregisterThumbnail(thumb);
+            }
+        }
+    }
+}
+
+/// Where dialog `d` of window `w` is on the overlay.
+pub(super) fn dialog_screen_rect(w: &Win, d: &Dialog, (cam_x, cam_y, zoom): (f64, f64, f64)) -> RECT {
+    let (l, t) = ((w.x + d.dx - cam_x) * zoom, (w.y + d.dy - cam_y) * zoom);
+    RECT {
+        left: l.round() as i32,
+        top: t.round() as i32,
+        right: (l + d.w * zoom).round() as i32,
+        bottom: (t + d.h * zoom).round() as i32,
     }
 }
 

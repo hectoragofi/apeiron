@@ -45,7 +45,12 @@ pub(super) struct Drag {
     pub(super) guides: Vec<snap::Guide>,
     /// Dropped now, the window would join this one's tabs.
     pub(super) tab_drop: Option<isize>,
+    /// Where every window was when it began, for Esc.
+    before: Vec<Before>,
 }
+
+/// A window before a drag: `(id, spot, maximized, normal size)`.
+type Before = (isize, (f64, f64), bool, Option<(i32, i32)>);
 
 /// A selection box being drawn on the overview, in screen pixels.
 pub(super) struct Marquee {
@@ -360,6 +365,7 @@ impl Canvas {
                 nudge: (0.0, 0.0),
                 guides: Vec::new(),
                 tab_drop: None,
+                before: Vec::new(),
             });
             // Every frame from here on the thumbnail follows the real window.
             self.ticker.start();
@@ -382,6 +388,7 @@ impl Canvas {
             Some(id) => self.stuck_with(id),
             None => Vec::new(),
         };
+        let group = self.with_sheets(group);
         self.push_skip = self.stacked_under(&group);
         // In the overview a drag over empty canvas draws a selection box;
         // elsewhere it pans.
@@ -392,7 +399,8 @@ impl Canvas {
             Marquee { from: p, to: p, base: self.selected.clone() }
         });
         self.dirty = true;
-        self.drag = Some(Drag { target, group, marquee, additive, resize: 0,
+        let before = self.wins.iter().map(|w| (w.id(), (w.x, w.y), w.maximized, w.normal)).collect();
+        self.drag = Some(Drag { before, target, group, marquee, additive, resize: 0,
             start: (0.0, 0.0, 0.0, 0.0),
             from: p,
             last: p,
@@ -463,8 +471,8 @@ impl Canvas {
                     self.drag = None;
                     return;
                 };
-                if i != 0 {
-                    self.raise(i);
+                if i >= group.len() {
+                    self.raise_on_overlay(id);
                 }
                 // Moved by hand: it's a window of its own now, not one to
                 // maximize again when landed on.
@@ -494,7 +502,8 @@ impl Canvas {
                 }
                 // One window dragged by itself onto another's title bar or
                 // label joins its tabs.
-                let drop = if group.len() == 1 { self.tab_drop_at(p, id) } else { None };
+                let alone = self.with_sheets(vec![id]).len() == group.len();
+                let drop = if alone { self.tab_drop_at(p, id) } else { None };
                 if let Some(d) = self.drag.as_mut() {
                     (d.nudge, d.guides, d.tab_drop) = (nudge, guides, drop);
                 }
@@ -503,6 +512,26 @@ impl Canvas {
             None => self.pan(dx, dy),
         }
         self.queue_view();
+    }
+
+    /// Esc while dragging windows: they go back where they were, and so do
+    /// the ones they pushed aside. False if nothing was being dragged.
+    pub(super) fn cancel_drag(&mut self) -> bool {
+        if !self.drag.as_ref().is_some_and(|d| d.target.is_some() && d.resize == 0) {
+            return false;
+        }
+        let Some(d) = self.drag.take() else { return false };
+        self.pushes.clear();
+        for (id, at, maximized, normal) in d.before {
+            if let Some(w) = self.wins.iter_mut().find(|w| w.id() == id) {
+                (w.x, w.y) = at;
+                // Taken out of maximized to be dragged: landing on it makes
+                // it so again.
+                (w.maximized, w.normal) = (maximized, normal);
+            }
+        }
+        self.update_view();
+        true
     }
 
     pub(super) fn mouse_up(&mut self) {
@@ -847,6 +876,7 @@ impl Canvas {
         self.cancel_hide();
         self.cancel_anim();
         self.drag = Some(Drag {
+            before: Vec::new(),
             target: None,
             group: Vec::new(),
             marquee: None,
