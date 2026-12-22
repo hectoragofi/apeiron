@@ -140,7 +140,8 @@ fn run(exe: &str, shots: Option<&str>) -> usize {
     a.busy(500);
     t.call(far(-3000));
     sleep(1500);
-    t.check("a slow app keeps its spot through quick moves", close(t.canvas_rect(main), spot));
+    let kept = close(t.canvas_rect(main), spot);
+    t.check("a slow app keeps its spot through quick moves", kept);
     t.call(json!({"op":"focus_window","hwnd":main.0 as isize}));
     sleep(500);
 
@@ -270,7 +271,7 @@ impl Check {
             (info.bmiHeader.biPlanes, info.bmiHeader.biBitCount) = (1, 32);
             let mut px = vec![0u8; (w * h * 4) as usize];
             GetDIBits(mem, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
-            for p in px.chunks_exact_mut(4) {
+            for p in px.as_chunks_mut::<4>().0 {
                 p.swap(0, 2);
                 p[3] = 255;
             }
@@ -379,8 +380,8 @@ fn pan(from: (i32, i32), by: (i32, i32)) {
 
 fn key(keys: &[VIRTUAL_KEY]) {
     let one = |vk: VIRTUAL_KEY, up: bool| {
-        let dwFlags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
-        send(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags, ..Default::default() } } });
+        let flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+        send(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() } } });
         sleep(20);
     };
     keys.iter().for_each(|&k| one(k, false));

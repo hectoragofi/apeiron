@@ -1218,7 +1218,7 @@ impl Canvas {
             self.focused = Some(h.0 as isize);
         }
         if let Some(h) = self.pending_focus {
-            self.to_front(h.0 as isize);
+            self.bring_forward(h.0 as isize);
         }
         let max = self.landing_maximized();
         self.place_windows_but(false, max);

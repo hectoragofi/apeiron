@@ -340,8 +340,9 @@ impl Canvas {
         self.cancel_hide();
         if let Some((i, resize)) = self.edge_at(p) {
             self.cancel_anim();
-            self.raise(i);
-            let w = &self.wins[0];
+            let id = self.wins[i].id();
+            self.raise_on_overlay(id);
+            let Some(w) = self.index(id).map(|i| &self.wins[i]) else { return };
             // Browsers stop painting while off screen or covered, so they'd
             // never redraw at the new size: park the real window on screen,
             // above the others (still under the overlay) until the next

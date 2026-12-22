@@ -100,7 +100,7 @@ impl Canvas {
 
     /// Window `id` goes to the front of the canvas's order, its sheets still
     /// in front of it.
-    pub(super) fn to_front(&mut self, id: isize) {
+    pub(super) fn bring_forward(&mut self, id: isize) {
         let group = self.with_sheets(vec![id]);
         let (mut front, rest): (Vec<Win>, Vec<Win>) = std::mem::take(&mut self.wins).into_iter().partition(|w| group.contains(&w.id()));
         front.extend(rest);
@@ -205,7 +205,7 @@ impl Canvas {
     /// Window `id` goes to the front of the overlay too, right away.
     pub(super) fn raise_on_overlay(&mut self, id: isize) {
         let before: Vec<isize> = self.wins.iter().map(Win::id).collect();
-        self.to_front(id);
+        self.bring_forward(id);
         let Some(last) = (0..before.len()).rev().find(|&k| self.wins[k].id() != before[k]) else { return };
         self.register_from(last);
         self.update_view();
@@ -333,7 +333,8 @@ fn order_moves(have: &[isize], want: &[isize]) -> Vec<(isize, Option<isize>)> {
         }
     }
     let mut stays = vec![false; n];
-    let mut at = (0..n).max_by_key(|&i| len[i]).unwrap_or(usize::MAX);
+    // (Of runs as long, the one nearest the front: raising takes a detour.)
+    let mut at = (0..n).rev().max_by_key(|&i| len[i]).unwrap_or(usize::MAX);
     while at != usize::MAX {
         stays[at] = true;
         at = prev[at];
