@@ -52,9 +52,12 @@ impl Canvas {
                 let z = if near_one { 1.0 } else { self.zoom };
                 let (mx, my, mw, mh) = self.active_monitor().1.rect();
                 let (cx, cy) = snap::centred(self.wins[i].vis(), (mw / z, mh / z));
-                let (x, y) = (cx - mx / z, cy - my / z);
+                let (mut x, mut y) = (cx - mx / z, cy - my / z);
                 if near_one {
-                    let h = self.wins[i].hwnd;
+                    if self.wins[i].maximized {
+                        (x, y) = self.camera_on(i);
+                    }
+                    let h = self.wins[self.front_of(i)].hwnd;
                     self.animate_to(x, y, 1.0, true, Some(h));
                 } else {
                     self.animate_to(x, y, z, false, None);
@@ -90,7 +93,8 @@ impl Canvas {
         let (mut x, mut y, mut focus) = (wx - p.0, wy - p.1, focus);
         if focus.is_none() && self.search.is_none() && self.cfg().land_framed {
             if let Some(((fx, fy), i)) = snap::framing(&self.vis_rects(), (x + mx, y + my, mw, mh)) {
-                (x, y, focus) = (fx - mx, fy - my, Some(self.wins[i].hwnd));
+                (x, y) = if self.wins[i].maximized { self.camera_on(i) } else { (fx - mx, fy - my) };
+                focus = Some(self.wins[self.front_of(i)].hwnd);
             }
         }
         self.animate_to(x, y, 1.0, true, focus);
@@ -214,7 +218,8 @@ impl Canvas {
             return;
         }
         let (x, y) = self.origin;
-        let back = self.entered.filter(|h| self.index(h.0 as isize).is_some());
+        // Or whatever was put on top of it meanwhile.
+        let back = self.entered.and_then(|h| self.index(h.0 as isize)).map(|i| self.wins[self.front_of(i)].hwnd);
         self.animate_to(x, y, 1.0, true, back);
     }
 
@@ -447,6 +452,13 @@ impl Canvas {
     }
 
     pub(super) fn focus(&mut self, i: usize) {
+        let (tx, ty) = self.camera_on(i);
+        let h = self.wins[i].hwnd;
+        self.animate_to(tx, ty, 1.0, true, Some(h));
+    }
+
+    /// Camera at zoom 1 that window `i` is landed on with.
+    fn camera_on(&self, i: usize) -> (f64, f64) {
         let w = &self.wins[i];
         let (mut tx, mut ty) = self.centre_on((w.x, w.y, w.w, w.h));
         // A maximized window lands exactly where maximized belongs.
@@ -457,8 +469,7 @@ impl Canvas {
                 (tx, ty) = (w.x - x as f64, w.y - y as f64);
             }
         }
-        let h = w.hwnd;
-        self.animate_to(tx, ty, 1.0, true, Some(h));
+        (tx, ty)
     }
 
     /// A window just placed in its slot: glide out to show where it went
@@ -495,7 +506,7 @@ impl Canvas {
         }
         if let Some(from) = from {
             a.moves = vec![(id, from, to)];
-            if let Some(w) = self.wins.get_mut(i) {
+            if let Some(w) = self.wins.iter_mut().find(|w| w.id() == id) {
                 (w.x, w.y) = from;
             }
         }
@@ -521,6 +532,11 @@ impl Canvas {
             // Where we'll rest at 1:1, so a later Esc comes back here rather
             // than undoing this move.
             self.origin = (x, y);
+        }
+        // The window we're going to is in front from the start, not only
+        // once we're there.
+        if let Some(h) = focus.filter(|h| commit && self.index(h.0 as isize).is_some()) {
+            self.raise_on_overlay(h.0 as isize);
         }
         self.anim = Some(Anim {
             from: (self.cam_x, self.cam_y, self.zoom),

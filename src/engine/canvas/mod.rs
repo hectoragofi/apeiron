@@ -26,6 +26,7 @@ mod reserve;
 mod resize;
 mod search;
 mod slotkeep;
+mod stacking;
 mod tabdrag;
 mod tabkeep;
 mod tabs;
@@ -56,7 +57,7 @@ use input::{Drag, Marquee, Swipe4, Touch};
 use menu::MenuAction;
 use resize::Resizing;
 use search::Switch;
-use thumbs::{vis_screen_rect, Thumb};
+use thumbs::{dialog_screen_rect, vis_screen_rect, Thumb};
 
 pub const MIN_ZOOM: f64 = 0.04;
 pub const MAX_ZOOM: f64 = 1.0;
@@ -138,6 +139,12 @@ const MOVED_DELAY_MS: u32 = 25;
 const RELEASE_DELAY_MS: u32 = 150;
 /// Display changes come in bursts; act once they've settled.
 const SCREEN_DELAY_MS: u32 = 250;
+/// Windows shoves windows around for a while after the displays change; by
+/// this long after, they can go back to their canvas spots.
+const RESETTLE_MS: u32 = 1200;
+/// However the displays keep changing, moves count as the user's again
+/// after this long.
+const RESETTLE_MAX: Duration = Duration::from_secs(5);
 /// Thumbnail opacity of windows that don't match the search.
 const DIMMED: u8 = 70;
 /// Space kept around a search result the camera frames, physical pixels.
@@ -160,6 +167,8 @@ pub const TIMER_SWITCH: usize = 10;
 pub const TIMER_PEEK: usize = 11;
 /// Explorer started again; its desktop should be up by now.
 pub const TIMER_EXPLORER: usize = 12;
+/// The displays changed and Windows is done moving windows about for it.
+pub const TIMER_RESETTLE: usize = 13;
 const SWITCH_DELAY_MS: u32 = 140;
 /// Minimized and hidden windows remembered at most.
 const MAX_AWAY: usize = 64;
@@ -189,6 +198,10 @@ struct Win {
     /// Where we last put the real window; if it's still there, our canvas
     /// position is authoritative (the window may be clamped off-screen).
     placed: Option<RECT>,
+    /// Spots it was asked to leave a moment ago and may still be at.
+    flight: stacking::Flight,
+    /// Its dialogs, topmost first: they go where it goes.
+    dialogs: Vec<stacking::Dialog>,
     /// One DWM thumbnail per display's overlay: `(overlay_hwnd, handle, last_sent)`.
     thumbs: Vec<(HWND, isize, Option<Thumb>)>,
     /// Invisible resize borders (left, top, right, bottom): the window rect
@@ -298,6 +311,18 @@ pub struct Canvas {
     launched: Option<Instant>,
     /// Windows that showed or uncloaked lately, and when.
     appeared: Vec<(isize, Instant)>,
+    /// Of those, the ones that were really shown, not just uncloaked with
+    /// the rest of a virtual desktop.
+    opened: Vec<(isize, Instant)>,
+    /// Small windows opened on top of their app's own window: `(it, the
+    /// window it's on)` (see `stacking`).
+    sheets: Vec<(isize, isize)>,
+    /// How often this landing has checked the real order so far.
+    restacks: u8,
+    /// The displays changed at this time and windows aren't back yet.
+    resettling: Option<Instant>,
+    /// The displays the windows' real spots were last right for.
+    known_mons: Vec<Monitor>,
     /// Windows the last idle refresh found new (not back from minimized).
     arrived: Vec<isize>,
     /// The first window event the pending refresh hasn't serviced yet.
@@ -466,6 +491,11 @@ impl Canvas {
             launch_tidy: false,
             launched: None,
             appeared: Vec::new(),
+            opened: Vec::new(),
+            sheets: Vec::new(),
+            restacks: 0,
+            resettling: None,
+            known_mons: Vec::new(),
             arrived: Vec::new(),
             refresh_since: None,
             menu: None,
@@ -587,6 +617,9 @@ impl Canvas {
             })
             .collect();
         self.attached = !self.displays.is_empty();
+        if self.resettling.is_none() {
+            self.known_mons = self.monitors_vec();
+        }
         (self.sw, self.sh) = self.displays.first().map_or_else(screen_size, |d| (d.mon.w as f64, d.mon.h as f64));
         mouse::set_monitors(&self.monitors_vec());
     }
@@ -649,6 +682,12 @@ impl Canvas {
             }
             self.update_view();
         }
+        // Now for the windows, once Windows has stopped moving them.
+        if self.resettling.is_some() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_RESETTLE, RESETTLE_MS, None);
+            }
+        }
         // Tiles stay above the overlays, in a work area that's still there.
         self.raise_pips();
         self.relayout_pips();
@@ -661,6 +700,8 @@ impl Canvas {
             self.close_menu();
         } else if self.search.is_some() {
             self.close_search();
+        } else if self.cancel_drag() {
+            // Everything it moved is back where it was.
         } else if !self.selected.is_empty() {
             self.selected.clear();
             self.dirty = true;
@@ -671,7 +712,18 @@ impl Canvas {
 
     pub fn on_timer(&mut self, id: usize) {
         match id {
-            TIMER_HIDE => self.hide_overlay(),
+            TIMER_HIDE => {
+                // The real windows show in the order the canvas did: wait
+                // for the ones being put in place, but not for ever.
+                if self.restacks < stacking::RESTACK_TRIES && self.restack() {
+                    self.restacks += 1;
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_HIDE, stacking::RESTACK_WAIT_MS, None);
+                    }
+                    return;
+                }
+                self.hide_overlay();
+            }
             TIMER_WHEEL => self.wheel_idle(),
             TIMER_SAVE => {
                 self.stop_timer(TIMER_SAVE);
@@ -695,12 +747,14 @@ impl Canvas {
                         self.fix_maximized_tabs();
                         self.join_arrivals();
                         self.welcome_back();
+                        self.bring_arrivals_in();
                         self.place_arrivals();
                         self.restore_tabs();
                     }
                 }
             }
             TIMER_SCREEN => self.apply_screen(),
+            TIMER_RESETTLE => self.resettle(),
             TIMER_MOVED => self.follow_moves(),
             TIMER_RELEASE if !self.shown => self.release_thumbnails(),
             TIMER_HOVER => self.hover_focus(),
@@ -905,10 +959,10 @@ impl Canvas {
 
     fn hit(&self, p: (f64, f64)) -> Option<usize> {
         // wins is topmost-first, so the first hit is the visible one.
-        self.wins.iter().position(|w| {
-            let r = vis_screen_rect(w, (self.cam_x, self.cam_y, self.zoom));
-            p.0 >= r.left as f64 && p.0 < r.right as f64 && p.1 >= r.top as f64 && p.1 < r.bottom as f64
-        })
+        // A window's dialogs are part of it, wherever they stick out.
+        let cam = (self.cam_x, self.cam_y, self.zoom);
+        let on = |r: RECT| p.0 >= r.left as f64 && p.0 < r.right as f64 && p.1 >= r.top as f64 && p.1 < r.bottom as f64;
+        self.wins.iter().position(|w| on(vis_screen_rect(w, cam)) || w.dialogs.iter().any(|d| on(dialog_screen_rect(w, d, cam))))
     }
 
     fn bounds(&self) -> Option<(f64, f64, f64, f64)> {

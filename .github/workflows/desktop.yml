@@ -1,0 +1,34 @@
+name: Desktop check
+
+# Runs Apeiron on the runner's real desktop with real windows, mouse and
+# keyboard, and checks what ends up where (see examples/desktop_check.rs).
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --bin apeiron --example desktop_check
+      - name: Check
+        timeout-minutes: 5
+        env:
+          APEIRON_DESKTOP_CHECK: "1"
+        run: target/debug/examples/desktop_check.exe target/debug/apeiron.exe shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-shots
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 7
