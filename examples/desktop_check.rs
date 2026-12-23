@@ -145,6 +145,21 @@ fn run(exe: &str, shots: Option<&str>) -> usize {
     t.call(json!({"op":"focus_window","hwnd":main.0 as isize}));
     sleep(500);
 
+    // Panned away from the window in use: a tooltip somewhere is no reason to
+    // go back to it.
+    click(at(main, 100, 12));
+    sleep(500);
+    t.call(far(3000));
+    sleep(2000);
+    let left = foreground() == main && !on_screen(main);
+    let tip = b.open("tip", 200, 200, 120, 40);
+    sleep(1500);
+    b.close(tip);
+    sleep(1500);
+    t.check("after panning away, a tooltip doesn't pull the view back", left && !on_screen(main));
+    t.call(json!({"op":"focus_window","hwnd":main.0 as isize}));
+    sleep(500);
+
     // Esc mid-drag.
     let (spot, other_spot) = (t.canvas_rect(main), t.canvas_rect(other));
     t.overview();
@@ -540,6 +555,15 @@ unsafe fn command(name: &str, line: &str, first: &mut Option<HWND>) {
                 let _ = EnableWindow(f, true);
             }
             let _ = DestroyWindow(HWND(n[0] as *mut _));
+        }
+        // Shown without taking the keyboard, as tooltips are.
+        "tip" => {
+            let (x, y, w, h) = (n[0] as i32, n[1] as i32, n[2] as i32, n[3] as i32);
+            let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+            let h = CreateWindowExW(ex, w!("ApeironCheck"), w!("tip"), WS_POPUP, x, y, w, h, None, None, None, None)
+                .unwrap_or_default();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            println!("{}", h.0 as isize);
         }
         _ => {
             let owner = if kind == "main" { None } else { *first };
