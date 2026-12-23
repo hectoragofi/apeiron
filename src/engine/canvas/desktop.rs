@@ -766,9 +766,11 @@ impl Canvas {
             return;
         }
         let mut changed = false;
+        let mut new = Vec::new();
         for id in self.arrived.clone() {
             let opened = self.opened.iter().any(|&(o, t)| o == id && t.elapsed() < APPEARED_FOR);
             let Some(i) = self.index(id).filter(|_| opened) else { continue };
+            new.push(id);
             let h = self.wins[i].hwnd;
             let Some(r) = wins::window_rect(h) else { continue };
             if let Some((on, _)) = self.sheet_owner(h, &r) {
@@ -787,7 +789,12 @@ impl Canvas {
         if changed {
             wins::save_parked(&self.parked);
         }
-        self.fly_if_unseen(unsafe { GetForegroundWindow() }.0 as isize);
+        // Only to one that has just opened: this runs whenever any window
+        // comes or goes, and the one in use may have been panned away from.
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        if new.contains(&fg) {
+            self.fly_if_unseen(fg);
+        }
     }
 
     /// While moving: windows that closed leave the canvas, and windows that
